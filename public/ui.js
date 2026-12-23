@@ -13,35 +13,40 @@ pages.home = () => {
 };
 pages.schedule = () => `<h1>Schedule</h1>${byDay(upcoming())}<h1>Results</h1>${byDay(games().filter(g => done(g)).reverse())}`;
 pages.playoffs = () => {
-  const series = {};
-  games().filter(g => ['playoff','championship'].includes(g.type)).forEach(g => (series[g.type + [g.home_id, g.away_id].sort()] ||= []).push(g));
-  return '<h1>Playoffs</h1>' + (Object.values(series).map(l => {
-    const ids = [l[0].home_id, l[0].away_id];
-    const wins = id => l.filter(g => done(g) && (g.home_score > g.away_score ? g.home_id : g.away_id) === id).length;
-    return `<h2>${l[0].type === 'championship' ? 'Championship' : 'Playoff series'}</h2><div class="panel">${ids.map(id => `<p>${team(id)} <b>${wins(id)}</b></p>`).join('')}</div>${gameCards(l)}`;
-  }).join('') || '<p>No playoff games scheduled yet.</p>');
+  const seeds = rank().slice(0, 8).map((r, i) => ({ id: r.t.id, n: i + 1 }));
+  const po = games().filter(g => done(g) && ['playoff','championship'].includes(g.type));
+  const match = ([a, b]) => {
+    const g = a && b && po.find(g => [g.home_id, g.away_id].includes(a.id) && [g.home_id, g.away_id].includes(b.id));
+    const score = s => g ? (g.home_id === s.id ? g.home_score : g.away_score) : '';
+    const win = g && g.home_score !== g.away_score ? (score(a) > score(b) ? a : b) : null;
+    const row = s => `<div class="${s && s === win ? 'won' : ''}"><span>${s ? `${s.n}. ${team(s.id)}` : 'To be decided'}</span><b>${s ? score(s) : ''}</b></div>`;
+    return { html: `<div class="panel">${row(a)}${row(b)}</div>`, win };
+  };
+  let pairs = [[0,7],[3,4],[1,6],[2,5]].map(([i, j]) => [seeds[i], seeds[j]]), champ;
+  const cols = ['Quarterfinals','Semifinals','Championship'].map(name => {
+    const m = pairs.map(match);
+    champ = m[0].win;
+    pairs = [0, 2].slice(0, m.length / 2).map(i => [m[i].win, m[i + 1].win]);
+    return `<section><h3>${name}</h3>${m.map(x => x.html).join('')}</section>`;
+  }).join('');
+  return `<h1>Playoff bracket</h1><p>${po.length ? 'Seeds come from the regular-season standings.' : 'If the season ended today.'}</p>${champ ? `<h2>Champion: ${team(champ.id)}</h2>` : ''}<div class="bracket">${cols}</div>`;
 };
-
+const latest = () => {
+  const at = id => new Date(by('games', id).starts_at), t = {};
+  [...D.stats].sort((a, b) => at(a.game_id) - at(b.game_id)).forEach(s => t[s.player_id] = s.team_id);
+  D.players.forEach(p => p.team_id = t[p.id] ?? null);
+};
 const matchRow = () => `<div class="match"><label>Away<select class="away">${teamOpts()}</select></label><label>Home<select class="home">${teamOpts()}</select></label><label>Date and time<input class="at" type="datetime-local"></label></div>`;
-const seasonBox = () => `<label>Season<input id="sn" value="${e(season || '2027')}"></label>`;
+const seasonBox = () => `<label>Season<input id="sn" value="${e(season || 'Season 1')}"></label>`;
 const views = {
-  '': () => `<h1>League office</h1><div class="grid">${[['schedule','Schedule games','Add a whole week at once'],['import','Enter a result','Import the game export'],['team','Create a team','With its roster'],['roster','Manage rosters','Sign, trade or release'],['news','Post news','Write an announcement'],['games','Edit games','Fix times, scores and status'],['stats','Edit stat lines','Correct any number'],['teams','Edit teams','Names, logos and colors'],['players','Edit players','Profiles and positions'],['conferences','Conferences','Add or rename'],['log','Activity log','Recent changes']].map(([h, t, d]) => `<a class="card tile" href="#admin/${h}"><strong>${t}</strong>${d}</a>`).join('')}</div><p><button data-act="logout">Exit Admin Mode</button></p>`,
+  '': () => `<h1>League office</h1><div class="grid">${[['schedule','Schedule games','Add a whole week at once'],['import','Enter a result','Import the game export'],['team','Create a team','Logo added for major colleges'],['news','Post news','Write an announcement'],['games','Edit games','Fix times, scores and status'],['stats','Edit stat lines','Correct any number'],['teams','Edit teams','Names, logos and colors'],['players','Edit players','Profiles and positions'],['conferences','Conferences','Add or rename'],['log','Activity log','Recent changes'],['reset','League reset','Erase and start over']].map(([h, t, d]) => `<a class="card tile" href="#admin/${h}"><strong>${t}</strong>${d}</a>`).join('')}</div><p><button data-act="logout">Exit Admin Mode</button></p>`,
   schedule: () => `<h1>Schedule games</h1><div class="panel">${seasonBox()}<label>Game type<select id="gt"><option>conference</option><option>nonconference</option><option>playoff</option><option>championship</option></select></label><div id="rows">${matchRow()}</div><button data-ui="row">Add another matchup</button> <button data-ui="games">Save schedule</button></div>`,
-  team: () => `<h1>Create a team</h1><div class="panel"><div class="card" id="prev"><h2>Team name</h2></div><label>Team name<input id="tn"></label><label>Abbreviation<input id="ta" maxlength="5"></label><label>College<input id="tc"></label><label>Coach<input id="th"></label><label>Logo image link<input id="tl"></label><label>Conference<select id="tf">${options('conferences')}</select></label><label>Primary color<input id="p1" type="color" value="#0b1f44"></label><label>Secondary color<input id="p2" type="color" value="#ff6a13"></label><label>Roster, one Roblox username per line<textarea id="names"></textarea></label><button data-ui="team">Create team</button></div>`,
-  roster: id => `<h1>Manage rosters</h1><label>Team<select id="rt">${teamOpts(id)}</select></label>${id ? `<div class="panel"><label>Sign players, one Roblox username per line<textarea id="names"></textarea></label><button data-ui="sign">Sign players</button></div><h2>Roster</h2>${table(['Player','Trade to','Release'], D.players.filter(p => p.team_id == id).map(p => [player(p), `<select data-move="${p.id}">${teamOpts(id)}</select>`, `<button data-ui="release" data-id="${p.id}">Release</button>`]))}` : ''}`
+  team: () => `<h1>Create a team</h1><div class="panel"><div class="card" id="prev"><h2>Team name</h2></div><label>Team name<input id="tn"></label><label>Abbreviation<input id="ta" maxlength="5"></label><label>College<input id="tc" list="cl"></label><datalist id="cl">${Object.keys(COLLEGES).map(c => `<option value="${e(c)}">`).join('')}</datalist><label>Coach<input id="th"></label><label>Logo image link<input id="tl"></label><label>Conference<select id="tf">${options('conferences')}</select></label><label>Primary color<input id="p1" type="color" value="#0b1f44"></label><label>Secondary color<input id="p2" type="color" value="#ff6a13"></label><button data-ui="team">Create team</button></div>`,
+  reset: () => `<h1>League reset</h1><div class="panel"><p>This permanently erases every conference, team, player, game, stat, news post and log entry.</p><label>Admin code<input id="code" type="password"></label><button data-ui="reset">Reset the league</button></div>`
 };
 const baseAdmin = pages.admin;
 pages.admin = (a, id) => D.admin && views[a] ? (a ? '<p><a href="#admin">Back to league office</a></p>' : '') + views[a](id) : `<div class="adm">${baseAdmin(a, id)}</div>`;
 
-async function sign(teamId) {
-  const skipped = [];
-  for (const username of new Set($('#names').value.split('\n').map(x => x.trim()).filter(Boolean))) {
-    const p = D.players.find(x => x.username.toLowerCase() === username.toLowerCase());
-    if (p?.team_id && p.team_id != teamId) skipped.push(p.username);
-    else await api('admin/players' + (p ? '/' + p.id : ''), p ? 'PUT' : 'POST', p ? { team_id: teamId } : { username, team_id: teamId });
-  }
-  return skipped.length ? `Already on another team, trade instead: ${skipped.join(', ')}` : 'Roster saved';
-}
 document.addEventListener('click', async ev => {
   const b = ev.target.closest('[data-ui]');
   if (!b) return;
@@ -60,25 +65,21 @@ document.addEventListener('click', async ev => {
       const o = { name: $('#tn').value.trim(), abbr: $('#ta').value.trim(), college: $('#tc').value.trim(), coach: $('#th').value, logo_url: $('#tl').value, conference_id: $('#tf').value, primary_color: $('#p1').value, secondary_color: $('#p2').value };
       if (!o.name || !o.abbr || !o.college) return toast('Add a team name, abbreviation and college');
       await api('admin/teams', 'POST', o);
-      const names = $('#names').value;
-      await load();
-      const t = D.teams.find(x => x.name === o.name);
-      location.hash = 'admin/roster/' + t.id; render(); $('#names').value = names;
-      msg = await sign(t.id); await load();
+      msg = 'Team created'; await load(); location.hash = 'teams';
     }
-    if (act === 'sign') { msg = await sign($('#rt').value); await load(); }
-    if (act === 'release') { if (!confirm('Release this player?')) return; await api('admin/players/' + b.dataset.id, 'PUT', { team_id: '' }); await load(); }
+    if (act === 'reset') {
+      if (!$('#code').value) return toast('Enter the admin code');
+      if (!confirm('Erase the whole league? This cannot be undone.')) return;
+      await api('admin/reset', 'POST', { code: $('#code').value });
+      season = ''; await load(); location.hash = 'admin'; msg = 'League reset';
+    }
     toast(msg);
   } finally { b.disabled = false; }
 });
-document.addEventListener('change', async ev => {
-  const x = ev.target;
-  if (x.id === 'rt') location.hash = 'admin/roster/' + x.value;
-  if (x.dataset.move && x.value && x.value !== $('#rt').value) { await api('admin/players/' + x.dataset.move, 'PUT', { team_id: x.value }); await load(); toast('Player traded'); }
-});
-document.addEventListener('input', () => { const p = $('#prev'); if (p) { p.style.setProperty('--c', $('#p1').value); p.style.background = $('#p2').value + '22'; p.firstChild.textContent = $('#tn').value || 'Team name'; } });
+document.addEventListener('input', () => { const p = $('#prev'); if (p) { p.style.setProperty('--c', $('#p1').value); p.style.background = $('#p2').value + '22'; p.firstChild.innerHTML = logo({ college: $('#tc').value, name: $('#tn').value, logo_url: $('#tl').value }) + e($('#tn').value || 'Team name'); } });
 removeEventListener('hashchange', render);
 render = function () {
+  latest();
   const [page = 'home', a, b] = location.hash.slice(1).split('/');
   $('#nav').innerHTML = ['home','schedule','standings','teams','players','stats','playoffs','news','admin'].map(p => `<a class="${p === (page || 'home') ? 'on' : ''}" href="#${p}">${p === 'admin' ? 'Admin Mode' : p[0].toUpperCase() + p.slice(1)}</a>`).join('');
   $('#main').innerHTML = (pages[page] || pages.home)(a || '', b);

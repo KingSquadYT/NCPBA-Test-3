@@ -13,7 +13,8 @@ create unique index if not exists players_name on players(lower(username));
 create table if not exists games(id serial primary key, season text not null, home_id int not null references teams, away_id int not null references teams check(home_id<>away_id), starts_at timestamptz not null, location text, type text not null default 'conference' check(type in ('conference','nonconference','playoff','championship')), status text not null default 'scheduled' check(status in ('scheduled','live','final','postponed','canceled')), home_score int check(home_score>=0), away_score int check(away_score>=0), recap text, import_hash text unique, raw_json jsonb);
 create table if not exists stats(id serial primary key, game_id int not null references games on delete cascade, player_id int not null references players, team_id int not null references teams, ${counting.map(c => `${c} int not null default 0${c === 'pm' ? '' : ` check(${c}>=0)`}`).join(', ')}, unique(game_id,player_id));
 create table if not exists news(id serial primary key, title text not null, category text, author text, image_url text, body text not null, published_at timestamptz not null default now());
-create table if not exists log(id serial primary key, at timestamptz default now(), action text, detail jsonb);`;
+create table if not exists log(id serial primary key, at timestamptz default now(), action text, detail jsonb);
+update games set season='Season 1' where season='2027';`;
 const COLS = {
   conferences: ['name','color'],
   teams: ['name','abbr','college','conference_id','division','coach','logo_url','primary_color','secondary_color'],
@@ -30,11 +31,14 @@ const same = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update
 const authed = req => { const [exp, mac] = (/(?:^|; )s=([^;]+)/.exec(req.headers.cookie || '')?.[1] || '').split('.'); return !!mac && +exp > Date.now() && same(mac, sign(exp)); };
 const cookie = (req, v, age) => `s=${v}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}${req.secure ? '; Secure' : ''}`;
 const tries = new Map();
-app.post('/api/login', (req, res) => {
+function checkCode(req) {
   const t = tries.get(req.ip);
   const n = t && t.until > Date.now() ? t : { count: 0, until: Date.now() + 900000 };
-  if (n.count >= 8) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
-  if (!same(String(req.body?.code || ''), ADMIN_CODE)) { n.count++; tries.set(req.ip, n); return res.status(401).json({ error: 'Incorrect admin code' }); }
+  if (n.count >= 8) fail('Too many attempts. Try again in 15 minutes.', 429);
+  if (!same(String(req.body?.code || ''), ADMIN_CODE)) { n.count++; tries.set(req.ip, n); fail('Incorrect admin code', 401); }
+}
+app.post('/api/login', (req, res) => {
+  checkCode(req);
   const exp = String(Date.now() + 8 * 3600000);
   res.set('Set-Cookie', cookie(req, `${exp}.${sign(exp)}`, 28800)).json({ ok: true });
 });
@@ -98,12 +102,13 @@ app.post('/api/admin/import', async (req, res) => {
     const rows = parsed.rows.map(r => {
       const team_id = r.side === 'Home' ? game.home_id : game.away_id;
       const found = players.find(p => p.username.toLowerCase() === r.username.toLowerCase());
-      const choice = String(map[r.username] ?? (found?.team_id === team_id ? found.id : ''));
-      const picked = players.find(p => String(p.id) === choice && p.team_id === team_id);
+      // Exact username match, on any team
+      const choice = String(map[r.username] ?? found?.id ?? 'new');
+      const picked = players.find(p => String(p.id) === choice);
       const ok = choice === 'skip' || (choice === 'new' && !found) || !!picked;
       if (picked && used.has(picked.id)) fail(`${picked.username} is matched twice`);
       if (picked) used.add(picked.id);
-      return { ...r, team_id, choice: ok ? choice : '', exists: !!found, note: found && found.team_id !== team_id ? 'Exists on another team or none. Move them in Admin, or skip.' : '' };
+      return { ...r, team_id, choice: ok ? choice : '', exists: !!found, note: '' };
     });
     const score = side => rows.filter(r => r.side === side).reduce((n, r) => n + r.pts, 0);
     const preview = { rows, warnings: parsed.warnings, home: score('Home'), away: score('Away'), hasStats: existing.length > 0 || game.status === 'final', game };
@@ -114,7 +119,7 @@ app.post('/api/admin/import', async (req, res) => {
     await db.query('delete from stats where game_id=$1', [game.id]);
     for (const r of rows) {
       if (r.choice === 'skip') continue;
-      const player_id = r.choice === 'new' ? (await insert(db, 'players', { username: r.username, team_id: r.team_id })).id : +r.choice;
+      const player_id = r.choice === 'new' ? (await insert(db, 'players', { username: r.username })).id : +r.choice;
       await insert(db, 'stats', { game_id: game.id, player_id, team_id: r.team_id, ...Object.fromEntries(counting.map(c => [c, r[c]])) });
     }
     await db.query("update games set status='final',home_score=$2,away_score=$3,import_hash=$4,raw_json=$5 where id=$1", [game.id, preview.home, preview.away, parsed.hash, JSON.stringify(parsed.data)]);
@@ -122,6 +127,11 @@ app.post('/api/admin/import', async (req, res) => {
     return { ...preview, saved: true };
   });
   res.json(result);
+});
+app.post('/api/admin/reset', async (req, res) => {
+  checkCode(req);
+  await tx(async db => { await db.query('truncate stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
+  res.json({ ok: true });
 });
 app.post('/api/admin/:table', save);
 app.route('/api/admin/:table/:id').put(save).delete(save);
