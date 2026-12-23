@@ -19,12 +19,14 @@ create table if not exists bot_sent(guild_id text, game_id int references games 
 create table if not exists bot_results(guild_id text, game_id int references games on delete cascade, message_id text, body text, primary key(guild_id,game_id));
 alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
+alter table games alter column starts_at drop not null;
+alter table games add column if not exists week int;
 update games set season='Season 1' where season='2027';`;
 const COLS = {
   conferences: ['name','color'],
   teams: ['name','abbr','college','conference_id','division','coach','logo_url','primary_color','secondary_color'],
   players: ['username','display_name','team_id','position','number','rating','avatar_url'],
-  games: ['season','home_id','away_id','starts_at','location','type','status','home_score','away_score','recap'],
+  games: ['season','home_id','away_id','starts_at','week','location','type','status','home_score','away_score','recap'],
   stats: ['game_id','player_id','team_id',...counting],
   news: ['title','category','author','image_url','body','published_at'],
 };

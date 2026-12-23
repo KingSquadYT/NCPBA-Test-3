@@ -2,7 +2,7 @@ let D, season = '', imp = {};
 const $ = s => document.querySelector(s);
 const e = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const by = (t, id) => D[t].find(x => x.id == id) || {};
-const when = d => new Date(d).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone;
+const when = d => !d ? 'Time TBD' : new Date(d).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone;
 const toast = m => { $('#toast').textContent = m; setTimeout(() => $('#toast').textContent = '', 5000); };
 async function api(url, method = 'GET', body) {
   const r = await fetch('/api/' + url, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
@@ -18,7 +18,7 @@ const logo = t => { const id = schoolId(t.college) || schoolId(t.name); const sr
 const team = id => { const t = by('teams', id); return `<a href="#team/${t.id}" style="color:inherit;border-bottom:3px solid ${e(t.primary_color)}">${logo(t)}${e(t.name)}</a>`; };
 const player = p => `<a href="#player/${p.id}">${e(p.display_name || p.username)}</a>`;
 const table = (head, rows) => rows.length ? `<div class="scroll"><table><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table></div>` : '<p>Nothing here yet.</p>';
-const games = () => D.games.filter(g => g.season === season && g.type !== 'test').sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at));
+const games = () => D.games.filter(g => g.season === season && g.type !== 'test').sort((a, b) => Date.parse(a.starts_at || '9999-01-01') - Date.parse(b.starts_at || '9999-01-01') || a.week - b.week);
 const done = g => g.status === 'final' && g.home_score != null && g.away_score != null;
 const real = s => by('games', s.game_id).type !== 'test';
 const countdown = g => { const m = Math.floor((new Date(g.starts_at) - Date.now()) / 60000); return g.status === 'scheduled' && m > 0 ? `in ${Math.floor(m / 1440)}d ${Math.floor(m / 60) % 24}h ${m % 60}m` : e(g.status); };
@@ -84,7 +84,7 @@ const pages = {
 };
 const REF = { conference_id: 'conferences', team_id: 'teams', home_id: 'teams', away_id: 'teams', player_id: 'players', game_id: 'games' };
 const OPT = { type: ['conference','nonconference','playoff','championship','test'], status: ['scheduled','live','final','postponed','canceled'] };
-const FIELDS = { conferences: 'name color', teams: 'name abbr college conference_id division coach logo_url primary_color secondary_color', players: 'username display_name avatar_url', games: 'season home_id away_id starts_at type status home_score away_score recap', stats: 'game_id player_id team_id twm twa tpm tpa ftm fta oreb dreb ast stl blk tov fouls pm', news: 'title category author image_url published_at body' };
+const FIELDS = { conferences: 'name color', teams: 'name abbr college conference_id division coach logo_url primary_color secondary_color', players: 'username display_name avatar_url', games: 'season home_id away_id week starts_at type status home_score away_score recap', stats: 'game_id player_id team_id twm twa tpm tpa ftm fta oreb dreb ast stl blk tov fouls pm', news: 'title category author image_url published_at body' };
 const label = (t, x) => t === 'games' ? `#${x.id} ${by('teams', x.away_id).name} at ${by('teams', x.home_id).name}${x.type === 'test' ? ' (TEST)' : ''}` : t === 'stats' ? `${by('players', x.player_id).username}, game #${x.game_id}` : x.name || x.username || x.title;
 const options = (t, v) => '<option value=""></option>' + D[t].map(x => `<option value="${x.id}" ${x.id == v ? 'selected' : ''}>${e(label(t, x))}</option>`).join('');
 const local = d => d ? new Date(new Date(d) - new Date(d).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';

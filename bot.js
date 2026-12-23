@@ -27,12 +27,12 @@ function commands() {
   const { SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType } = require('discord.js');
   const base = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild).setContexts(InteractionContextType.Guild);
   const withChannel = c => c.addChannelOption(o => o.setName('channel').setDescription('Where to post').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement).setRequired(true));
-  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), base('stop-posts', 'Stop automatic league posts')];
+  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
 async function start(pool) {
   const { Client, Events, GatewayIntentBits, PermissionFlagsBits: P, MessageFlags, EmbedBuilder } = require('discord.js');
-  const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+  const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
   const q = (sql, v) => pool.query(sql, v).then(r => r.rows);
   const embed = () => new EmbedBuilder().setColor(0x0197e5);
   const icons = async guild => (await client.guilds.fetch(guild)).emojis.fetch();
@@ -93,11 +93,38 @@ async function start(pool) {
     if (busy) return;
     busy = true;
     try {
-      const configs = await q('select * from bot_channels');
+      const configs = await q("select * from bot_channels where kind<>'freeagent'");
       const run = async c => c.kind === 'standings' ? refresh(c, await standings(c.guild_id)) : c.kind === 'schedule' ? announce(c) : results(c);
       for (const c of configs) await run(c).catch(e => console.error('Discord', c.guild_id, e.message));
     } catch (e) { console.error('Discord', e.message); }
     finally { busy = false; }
+  }
+
+  const teamRolesFor = async (guild, freeId) => {
+    const names = new Set((await q('select name,college from teams')).flatMap(t => [t.name, t.college].map(key)).filter(Boolean));
+    return [...(await guild.roles.fetch()).values()].filter(r => r.id !== freeId && names.has(key(r.name)));
+  };
+  const loaded = new Set();
+  let syncing = false;
+  async function syncRoles() {
+    if (syncing) return;
+    syncing = true;
+    try {
+      for (const c of await q("select * from bot_channels where kind='freeagent'")) {
+        try {
+          const guild = await client.guilds.fetch(c.guild_id);
+          if (!loaded.has(guild.id)) { await guild.members.fetch(); loaded.add(guild.id); }
+          const teamRoles = await teamRolesFor(guild, c.channel_id);
+          if (!teamRoles.length) continue; // never mark everyone a free agent when no team roles match
+          for (const m of guild.members.cache.values()) {
+            if (m.user.bot || m.pending) continue;
+            const onTeam = teamRoles.some(r => m.roles.cache.has(r.id));
+            if (onTeam === m.roles.cache.has(c.channel_id)) await (onTeam ? m.roles.remove(c.channel_id) : m.roles.add(c.channel_id));
+          }
+        } catch (e) { console.error('Discord roles', c.guild_id, e.message); }
+      }
+    } catch (e) { console.error('Discord roles', e.message); }
+    finally { syncing = false; }
   }
 
   client.on(Events.InteractionCreate, async i => {
@@ -105,6 +132,14 @@ async function start(pool) {
     try {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
       if (i.commandName === 'stop-posts') { await q('delete from bot_channels where guild_id=$1', [i.guildId]); return await i.editReply('Automatic posts stopped.'); }
+      if (i.commandName === 'free-agent-role') {
+        const guild = await client.guilds.fetch(i.guildId), role = await guild.roles.fetch(i.options.getRole('role', true).id);
+        if (role.id === guild.id || !role.editable || role.permissions.any([P.Administrator, P.ManageGuild, P.ManageRoles, P.ManageChannels, P.KickMembers, P.BanMembers], false)) return await i.editReply('Pick an ordinary role below mine, and give me Manage Roles.');
+        await setChannel(i.guildId, 'freeagent', role.id, null);
+        const found = await teamRolesFor(guild, role.id);
+        syncRoles();
+        return await i.editReply(`Free Agent updates are on. Team roles matched (${found.length}): ${found.map(r => r.name).join(', ').slice(0, 1500) || 'none, so nothing will change yet'}`);
+      }
       const channel = await client.channels.fetch(i.options.getChannel('channel', true).id);
       if (!channel.permissionsFor(channel.guild.members.me)?.has([P.ViewChannel, P.SendMessages, P.EmbedLinks, P.ReadMessageHistory])) return await i.editReply(`I need View Channel, Send Messages, Embed Links and Read Message History in ${channel}.`);
       if (i.commandName === 'standings') {
@@ -130,7 +165,8 @@ async function start(pool) {
   client.once(Events.ClientReady, async () => {
     try { await client.application.commands.set(commands()); console.log('Discord bot online'); }
     catch (e) { console.error('Discord commands', e.message); }
-    tick(); setInterval(tick, 30000);
+    const loop = () => { tick(); syncRoles(); };
+    loop(); setInterval(loop, 30000);
   });
   await client.login(process.env.DISCORD_TOKEN);
 }
