@@ -1,0 +1,134 @@
+const express = require('express'), crypto = require('crypto'), { Pool } = require('pg');
+const { F, pts, parseExport } = require('./stats');
+const { DATABASE_URL, ADMIN_CODE, SESSION_SECRET, PGSSL, PORT = 3000 } = process.env;
+if (!DATABASE_URL || !ADMIN_CODE || !SESSION_SECRET) throw Error('Set DATABASE_URL, ADMIN_CODE and SESSION_SECRET');
+const pool = new Pool({ connectionString: DATABASE_URL, ssl: PGSSL ? { rejectUnauthorized: false } : undefined });
+const counting = Object.values(F);
+const hex = c => `${c} text not null default '#14213d' check (${c} ~ '^#[0-9a-fA-F]{6}$')`;
+const SCHEMA = `
+create table if not exists conferences(id serial primary key, name text unique not null, ${hex('color')});
+create table if not exists teams(id serial primary key, name text unique not null, abbr text not null, college text not null, conference_id int references conferences on delete set null, division text, coach text, logo_url text, ${hex('primary_color')}, ${hex('secondary_color')});
+create table if not exists players(id serial primary key, username text not null, display_name text, team_id int references teams on delete set null, position text, number int, rating int check(rating between 0 and 100), avatar_url text);
+create unique index if not exists players_name on players(lower(username));
+create table if not exists games(id serial primary key, season text not null, home_id int not null references teams, away_id int not null references teams check(home_id<>away_id), starts_at timestamptz not null, location text, type text not null default 'conference' check(type in ('conference','nonconference','playoff','championship')), status text not null default 'scheduled' check(status in ('scheduled','live','final','postponed','canceled')), home_score int check(home_score>=0), away_score int check(away_score>=0), recap text, import_hash text unique, raw_json jsonb);
+create table if not exists stats(id serial primary key, game_id int not null references games on delete cascade, player_id int not null references players, team_id int not null references teams, ${counting.map(c => `${c} int not null default 0${c === 'pm' ? '' : ` check(${c}>=0)`}`).join(', ')}, unique(game_id,player_id));
+create table if not exists news(id serial primary key, title text not null, category text, author text, image_url text, body text not null, published_at timestamptz not null default now());
+create table if not exists log(id serial primary key, at timestamptz default now(), action text, detail jsonb);`;
+const COLS = {
+  conferences: ['name','color'],
+  teams: ['name','abbr','college','conference_id','division','coach','logo_url','primary_color','secondary_color'],
+  players: ['username','display_name','team_id','position','number','rating','avatar_url'],
+  games: ['season','home_id','away_id','starts_at','location','type','status','home_score','away_score','recap'],
+  stats: ['game_id','player_id','team_id',...counting],
+  news: ['title','category','author','image_url','body','published_at'],
+};
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }), express.static('public'));
+const sign = v => crypto.createHmac('sha256', SESSION_SECRET + ADMIN_CODE).update(v).digest('hex');
+const same = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update(a).digest(), crypto.createHash('sha256').update(b).digest());
+const authed = req => { const [exp, mac] = (/(?:^|; )s=([^;]+)/.exec(req.headers.cookie || '')?.[1] || '').split('.'); return !!mac && +exp > Date.now() && same(mac, sign(exp)); };
+const cookie = (req, v, age) => `s=${v}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}${req.secure ? '; Secure' : ''}`;
+const tries = new Map();
+app.post('/api/login', (req, res) => {
+  const t = tries.get(req.ip);
+  const n = t && t.until > Date.now() ? t : { count: 0, until: Date.now() + 900000 };
+  if (n.count >= 8) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+  if (!same(String(req.body?.code || ''), ADMIN_CODE)) { n.count++; tries.set(req.ip, n); return res.status(401).json({ error: 'Incorrect admin code' }); }
+  const exp = String(Date.now() + 8 * 3600000);
+  res.set('Set-Cookie', cookie(req, `${exp}.${sign(exp)}`, 28800)).json({ ok: true });
+});
+app.post('/api/logout', (req, res) => res.set('Set-Cookie', cookie(req, '', 0)).json({ ok: true }));
+app.get('/api/data', async (req, res) => {
+  const out = { admin: authed(req) };
+  for (const [t, c] of Object.entries(COLS)) out[t] = (await pool.query(`select id,${c}${t === 'games' ? ',import_hash is not null as imported' : ''} from ${t} order by id`)).rows;
+  if (out.admin) out.log = (await pool.query('select * from log order by id desc limit 100')).rows;
+  res.json(out);
+});
+app.use('/api/admin', (req, res, next) => authed(req) ? next() : res.status(401).json({ error: 'Admin session required' }));
+async function tx(fn) {
+  const db = await pool.connect();
+  try { await db.query('begin'); const r = await fn(db); await db.query('commit'); return r; }
+  catch (e) { await db.query('rollback'); throw e; }
+  finally { db.release(); }
+}
+const fail = (m, status = 400) => { throw Object.assign(Error(m), { status }); };
+const logIt = (db, action, detail) => db.query('insert into log(action,detail) values($1,$2)', [action, JSON.stringify(detail)]);
+const insert = async (db, t, o) => { const k = Object.keys(o); return (await db.query(`insert into ${t}(${k}) values(${k.map((_, i) => '$' + (i + 1))}) returning *`, Object.values(o))).rows[0]; };
+const shift = (db, gameId, teamId, d) => d && db.query('update games set home_score=case when home_id=$2 then coalesce(home_score,0)+$3::int else home_score end, away_score=case when away_id=$2 then coalesce(away_score,0)+$3::int else away_score end where id=$1', [gameId, teamId, d]);
+
+async function save(req, res) {
+  const { table, id } = req.params;
+  if (!Object.hasOwn(COLS, table)) fail('Unknown section', 404);
+  const o = {};
+  for (const c of COLS[table]) if (req.body && c in req.body) o[c] = req.body[c] === '' ? null : req.body[c];
+  if (req.method !== 'DELETE' && !Object.keys(o).length) fail('Nothing to save');
+  await tx(async db => {
+    const old = id ? (await db.query(`select * from ${table} where id=$1 for update`, [id])).rows[0] : null;
+    if (id && !old) fail('Record not found', 404);
+    let now = null;
+    if (req.method === 'DELETE') await db.query(`delete from ${table} where id=$1`, [id]);
+    else if (id) now = (await db.query(`update ${table} set ${Object.keys(o).map((k, i) => `${k}=$${i + 2}`)} where id=$1 returning *`, [id, ...Object.values(o)])).rows[0];
+    else now = await insert(db, table, o);
+    if (table === 'stats') {
+      if (now && !(await db.query('select 1 from games where id=$1 and $2 in (home_id,away_id)', [now.game_id, now.team_id])).rowCount) fail('That team did not play in this game');
+      if (old) await shift(db, old.game_id, old.team_id, -pts(old));
+      if (now) await shift(db, now.game_id, now.team_id, pts(now));
+    }
+    if (table === 'games' && old && now && (old.home_id !== now.home_id || old.away_id !== now.away_id) && (await db.query('select 1 from stats where game_id=$1 limit 1', [id])).rowCount) fail('Delete this game’s stats before changing its teams');
+    if (old) delete old.raw_json;
+    if (now) delete now.raw_json;
+    await logIt(db, `${req.method} ${table}`, { old, now });
+  });
+  res.json({ ok: true });
+}
+app.post('/api/admin/import', async (req, res) => {
+  const { game_id, json, map = {}, commit, replace } = req.body || {};
+  let parsed;
+  try { parsed = parseExport(json); } catch (e) { fail(e.message); }
+  const result = await tx(async db => {
+    const game = (await db.query('select * from games where id=$1 for update', [game_id])).rows[0];
+    if (!game) fail('Select a game');
+    if (['canceled','postponed'].includes(game.status)) fail('Change the game status before importing');
+    const dup = (await db.query('select id from games where import_hash=$1 and id<>$2', [parsed.hash, game.id])).rows[0];
+    if (dup) fail(`Duplicate: this export is already on game #${dup.id}. Review it on the Schedule page.`, 409);
+    const existing = (await db.query('select * from stats where game_id=$1', [game.id])).rows;
+    const players = (await db.query('select * from players')).rows;
+    const used = new Set();
+    const rows = parsed.rows.map(r => {
+      const team_id = r.side === 'Home' ? game.home_id : game.away_id;
+      const found = players.find(p => p.username.toLowerCase() === r.username.toLowerCase());
+      const choice = String(map[r.username] ?? (found?.team_id === team_id ? found.id : ''));
+      const picked = players.find(p => String(p.id) === choice && p.team_id === team_id);
+      const ok = choice === 'skip' || (choice === 'new' && !found) || !!picked;
+      if (picked && used.has(picked.id)) fail(`${picked.username} is matched twice`);
+      if (picked) used.add(picked.id);
+      return { ...r, team_id, choice: ok ? choice : '', exists: !!found, note: found && found.team_id !== team_id ? 'Exists on another team or none. Move them in Admin, or skip.' : '' };
+    });
+    const score = side => rows.filter(r => r.side === side).reduce((n, r) => n + r.pts, 0);
+    const preview = { rows, warnings: parsed.warnings, home: score('Home'), away: score('Away'), hasStats: existing.length > 0 || game.status === 'final', game };
+    delete game.raw_json;
+    if (!commit) return preview;
+    if (rows.some(r => !r.choice)) fail('Resolve every unmatched player first');
+    if (preview.hasStats && !replace) fail('This game already has results. Tick “Replace existing results”.', 409);
+    await db.query('delete from stats where game_id=$1', [game.id]);
+    for (const r of rows) {
+      if (r.choice === 'skip') continue;
+      const player_id = r.choice === 'new' ? (await insert(db, 'players', { username: r.username, team_id: r.team_id })).id : +r.choice;
+      await insert(db, 'stats', { game_id: game.id, player_id, team_id: r.team_id, ...Object.fromEntries(counting.map(c => [c, r[c]])) });
+    }
+    await db.query("update games set status='final',home_score=$2,away_score=$3,import_hash=$4,raw_json=$5 where id=$1", [game.id, preview.home, preview.away, parsed.hash, JSON.stringify(parsed.data)]);
+    await logIt(db, 'IMPORT game', { game_id: game.id, home: preview.home, away: preview.away, replaced: existing, json: parsed.data });
+    return { ...preview, saved: true };
+  });
+  res.json(result);
+});
+app.post('/api/admin/:table', save);
+app.route('/api/admin/:table/:id').put(save).delete(save);
+app.use((err, req, res, next) => {
+  const status = err.status || (err.code?.startsWith?.('23') || err.code?.startsWith?.('22') ? 400 : 500);
+  if (status === 500) console.error(err);
+  const msg = err.code === '23503' ? 'This record is linked to other records, or a linked record is missing.' : status === 500 ? 'Server error' : err.message;
+  res.status(status).json({ error: msg });
+});
+pool.query(SCHEMA).then(() => app.listen(PORT, () => console.log('NCPBA on ' + PORT)));
