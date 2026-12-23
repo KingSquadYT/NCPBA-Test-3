@@ -27,7 +27,7 @@ function commands() {
   const { SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType } = require('discord.js');
   const base = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild).setContexts(InteractionContextType.Guild);
   const withChannel = c => c.addChannelOption(o => o.setName('channel').setDescription('Where to post').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement).setRequired(true));
-  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
+  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
 async function start(pool) {
@@ -47,17 +47,26 @@ async function start(pool) {
     while (lines.join('\n').length > 4000) lines.pop();
     return embed().setTitle(`NCPBA standings · ${season}`).setDescription(lines.join('\n') || 'No teams yet.');
   };
+  const unscheduled = async guild => {
+    const saved = await q("select channel_id from bot_channels where guild_id=$1 and kind='week'", [guild]);
+    const week = +(saved[0]?.channel_id || 1);
+    const games = await q("select home_id, away_id, starts_at, status from games where week=$1 and type<>'test' and status<>'canceled' and season=(select max(season) from games where type<>'test') order by id", [week]);
+    const name = await namer(guild);
+    const lines = games.filter(g => !g.starts_at && g.status !== 'final').map(g => `• ${name(g.away_id)} at ${name(g.home_id)}`);
+    while (lines.join('\n').length > 4000) lines.pop();
+    return embed().setTitle(`Week ${week}: games to be scheduled`).setDescription(lines.join('\n') || (games.length ? 'Every game this week has a time or a result.' : 'No games are on the schedule for this week.'));
+  };
   const setChannel = (guild, kind, channel, message) => q('insert into bot_channels values($1,$2,$3,$4) on conflict(guild_id,kind) do update set channel_id=$3, message_id=$4', [guild, kind, channel, message]);
   const last = new Map();
 
   async function refresh(c, card) {
     const key = c.message_id + JSON.stringify(card.data);
-    if (last.get(c.guild_id) === key) return;
+    if (last.get(c.guild_id + c.kind) === key) return;
     const channel = await client.channels.fetch(c.channel_id);
     let msg = c.message_id && await channel.messages.edit(c.message_id, { embeds: [card] }).catch(e => { if (e.code !== 10008) throw e; });
     if (!msg) msg = await channel.send({ embeds: [card] });
-    await setChannel(c.guild_id, 'standings', c.channel_id, msg.id);
-    last.set(c.guild_id, msg.id + JSON.stringify(card.data));
+    await setChannel(c.guild_id, c.kind, c.channel_id, msg.id);
+    last.set(c.guild_id + c.kind, msg.id + JSON.stringify(card.data));
   }
   async function announce(c) {
     const games = await q(`select g.id, g.starts_at, g.type, g.home_id, g.away_id, s.starts_at sent from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
@@ -70,18 +79,18 @@ async function start(pool) {
     }
   }
   async function results(c) {
-    const games = await q(`select g.id, g.type, g.home_id, g.away_id, g.home_score, g.away_score, r.message_id, r.body from games g left join bot_results r on r.game_id=g.id and r.guild_id=$1 where g.status='final' and g.home_score is not null and g.away_score is not null and (r.game_id is null or r.message_id is not null) order by g.starts_at`, [c.guild_id]);
+    const games = await q(`select g.id, g.type, g.forfeit, g.home_id, g.away_id, g.home_score, g.away_score, r.message_id, r.body from games g left join bot_results r on r.game_id=g.id and r.guild_id=$1 where g.status='final' and g.home_score is not null and g.away_score is not null and (r.game_id is null or r.message_id is not null) order by g.starts_at`, [c.guild_id]);
     if (!games.length) return;
     const stats = await q('select s.*, p.username, p.display_name from stats s join players p on p.id=s.player_id where s.game_id=any($1)', [games.map(g => g.id)]);
     let name, channel;
     for (const g of games) {
       const winner = g.home_score === g.away_score ? null : g.home_score > g.away_score ? g.home_id : g.away_id;
-      const best = stats.filter(s => s.game_id === g.id && (!winner || s.team_id === winner)).sort((x, y) => eff(y) - eff(x))[0];
-      const body = JSON.stringify([g.away_id, g.away_score, g.home_id, g.home_score, best && [best.player_id, statLine(best)]]);
+      const best = g.forfeit ? undefined : stats.filter(s => s.game_id === g.id && (!winner || s.team_id === winner)).sort((x, y) => eff(y) - eff(x))[0];
+      const body = JSON.stringify([g.away_id, g.away_score, g.home_id, g.home_score, best && [best.player_id, statLine(best)], ...(g.forfeit ? ['forfeit'] : [])]);
       if (body === g.body) continue;
       name ||= await namer(c.guild_id);
       channel ||= await client.channels.fetch(c.channel_id);
-      const card = embed().setTitle((g.type === 'test' ? 'TEST · ' : '') + (g.message_id ? 'Final (corrected)' : 'Final')).setDescription(`${name(g.away_id)}  **${g.away_score}**\n${name(g.home_id)}  **${g.home_score}**${winner ? `\n\n🏆 ${name(winner)} wins` : ''}`);
+      const card = embed().setTitle((g.type === 'test' ? 'TEST · ' : '') + (g.message_id ? 'Final (corrected)' : 'Final')).setDescription(`${name(g.away_id)}  **${g.away_score}**\n${name(g.home_id)}  **${g.home_score}**${winner ? `\n\n🏆 ${name(winner)} wins${g.forfeit ? ' by forfeit' : ''}` : ''}`);
       if (best) card.addFields({ name: 'Player of the game', value: `**${(best.display_name || best.username).replace(/[*_`~|]/g, '\\$&')}** · ${name(best.team_id)}\n${statLine(best)}` });
       let msg = g.message_id && await channel.messages.edit(g.message_id, { embeds: [card] }).catch(e => { if (e.code !== 10008) throw e; });
       if (!msg) msg = await channel.send({ embeds: [card] });
@@ -93,8 +102,8 @@ async function start(pool) {
     if (busy) return;
     busy = true;
     try {
-      const configs = await q("select * from bot_channels where kind<>'freeagent'");
-      const run = async c => c.kind === 'standings' ? refresh(c, await standings(c.guild_id)) : c.kind === 'schedule' ? announce(c) : results(c);
+      const configs = await q("select * from bot_channels where kind not in ('freeagent','week')");
+      const run = async c => c.kind === 'standings' ? refresh(c, await standings(c.guild_id)) : c.kind === 'unscheduled' ? refresh(c, await unscheduled(c.guild_id)) : c.kind === 'schedule' ? announce(c) : results(c);
       for (const c of configs) await run(c).catch(e => console.error('Discord', c.guild_id, e.message));
     } catch (e) { console.error('Discord', e.message); }
     finally { busy = false; }
@@ -132,6 +141,12 @@ async function start(pool) {
     try {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
       if (i.commandName === 'stop-posts') { await q('delete from bot_channels where guild_id=$1', [i.guildId]); return await i.editReply('Automatic posts stopped.'); }
+      if (i.commandName === 'set-week') {
+        const week = i.options.getInteger('week', true);
+        await setChannel(i.guildId, 'week', String(week), null);
+        tick();
+        return await i.editReply(`The current week is now Week ${week}.`);
+      }
       if (i.commandName === 'free-agent-role') {
         const guild = await client.guilds.fetch(i.guildId), role = await guild.roles.fetch(i.options.getRole('role', true).id);
         if (role.id === guild.id || !role.editable || role.permissions.any([P.Administrator, P.ManageGuild, P.ManageRoles, P.ManageChannels, P.KickMembers, P.BanMembers], false)) return await i.editReply('Pick an ordinary role below mine, and give me Manage Roles.');
@@ -146,6 +161,10 @@ async function start(pool) {
         const msg = await channel.send({ embeds: [await standings(i.guildId)] });
         await setChannel(i.guildId, 'standings', channel.id, msg.id);
         await i.editReply(`Standings posted in ${channel}. I’ll keep that message updated.`);
+      } else if (i.commandName === 'unscheduled-channel') {
+        const msg = await channel.send({ embeds: [await unscheduled(i.guildId)] });
+        await setChannel(i.guildId, 'unscheduled', channel.id, msg.id);
+        await i.editReply(`This week’s unscheduled games are in ${channel}. I’ll keep that message updated.`);
       } else if (i.commandName === 'results-channel') {
         await q('delete from bot_results where guild_id=$1', [i.guildId]);
         await q("insert into bot_results(guild_id,game_id) select $1,id from games where status='final'", [i.guildId]);

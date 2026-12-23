@@ -21,7 +21,7 @@ const table = (head, rows) => rows.length ? `<div class="scroll"><table><tr>${he
 const games = () => D.games.filter(g => g.season === season && g.type !== 'test').sort((a, b) => Date.parse(a.starts_at || '9999-01-01') - Date.parse(b.starts_at || '9999-01-01') || a.week - b.week);
 const done = g => g.status === 'final' && g.home_score != null && g.away_score != null;
 const real = s => by('games', s.game_id).type !== 'test';
-const countdown = g => { const m = Math.floor((new Date(g.starts_at) - Date.now()) / 60000); return g.status === 'scheduled' && m > 0 ? `in ${Math.floor(m / 1440)}d ${Math.floor(m / 60) % 24}h ${m % 60}m` : e(g.status); };
+const countdown = g => { const m = Math.floor((new Date(g.starts_at) - Date.now()) / 60000); return g.forfeit ? 'Forfeit' : g.status === 'scheduled' && m > 0 ? `in ${Math.floor(m / 1440)}d ${Math.floor(m / 60) % 24}h ${m % 60}m` : e(g.status); };
 const side = (g, id, score, at = '') => `<h3 class="side">${logo(by('teams', id))}<span>${at}${e(by('teams', id).name)}</span><b>${done(g) ? score : ''}</b></h3>`;
 const gameCards = list => list.length ? `<div class="grid">${list.map(g => `<a class="card" href="#game/${g.id}">${side(g, g.away_id, g.away_score)}${side(g, g.home_id, g.home_score, 'at ')}<div>${when(g.starts_at)}</div><div>${countdown(g)}</div></a>`).join('')}</div>` : '<p>No games yet.</p>';
 function rank(conf) {

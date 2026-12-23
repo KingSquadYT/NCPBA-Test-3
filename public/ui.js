@@ -46,7 +46,7 @@ const views = {
 };
 Object.assign(views, {
   times: () => `<h1>Set game times</h1>${table(['Game','Week','Date and time',''], games().filter(g => ['scheduled','postponed'].includes(g.status)).map(g => [e(label('games', g)), e(g.week), `<input type="datetime-local" data-time="${g.id}" value="${local(g.starts_at)}">`, `<button data-ui="time" data-id="${g.id}">Save</button>`]))}`,
-  score: () => `<h1>Set final score</h1><div class="panel"><label>Game<select id="sg">${options('games')}</select></label><label>Away score<input id="as" type="number" min="0" inputmode="numeric"></label><label>Home score<input id="hs" type="number" min="0" inputmode="numeric"></label><button data-ui="score">Save final score</button></div>`,
+  score: () => `<h1>Set final score</h1><div class="panel"><label>Game<select id="sg">${options('games')}</select></label><label>Away score<input id="as" type="number" min="0" inputmode="numeric"></label><label>Home score<input id="hs" type="number" min="0" inputmode="numeric"></label><label>Forfeit (no scores needed)<select id="ff"><option value="">No forfeit</option><option value="away">Away team takes the loss</option><option value="home">Home team takes the loss</option></select></label><button data-ui="score">Save result</button></div>`,
   test: () => `<h1>Test game</h1><p>Hidden from the public pages, stats and standings. The bot still posts it. Pick a time a few minutes from now.</p><div class="panel">${matchRow()}<button data-ui="test">Schedule test game</button></div>`,
   remove: () => `<h1>Remove results</h1>${table(['Game','Date','Score',''], D.games.filter(g => done(g) || g.type === 'test').map(g => [e(label('games', g)), when(g.starts_at), done(g) ? `${g.away_score} - ${g.home_score}` : '', `<button data-ui="remove" data-id="${g.id}">Remove</button>`]))}`
 });
@@ -107,10 +107,15 @@ document.addEventListener('click', async ev => {
       season = ''; await load(); location.hash = 'admin'; msg = 'League reset';
     }
     if (act === 'score') {
-      const id = $('#sg').value, away = $('#as').value, home = $('#hs').value;
-      if (!id || !/^\d+$/.test(away) || !/^\d+$/.test(home) || +away === +home) return toast('Choose a game and enter two different whole-number scores');
-      await api('admin/games/' + id, 'PUT', { status: 'final', away_score: +away, home_score: +home });
-      await load(); msg = 'Final score saved';
+      const id = $('#sg').value, ff = $('#ff').value;
+      let away = $('#as').value, home = $('#hs').value;
+      if (!id) return toast('Choose a game');
+      if (ff) {
+        if (!confirm(`Give the ${ff} team a forfeit loss? Any imported stats for this game stay counted.`)) return;
+        [away, home] = ff === 'away' ? ['0', '2'] : ['2', '0'];
+      } else if (!/^\d+$/.test(away) || !/^\d+$/.test(home) || +away === +home) return toast('Enter two different whole-number scores');
+      await api('admin/games/' + id, 'PUT', { status: 'final', away_score: +away, home_score: +home, forfeit: !!ff });
+      await load(); msg = ff ? 'Forfeit saved' : 'Final score saved';
     }
     if (act === 'test') {
       const m = $('.match'), away_id = m.querySelector('.away').value, home_id = m.querySelector('.home').value, at = m.querySelector('.at').value;

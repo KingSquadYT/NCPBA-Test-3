@@ -21,12 +21,13 @@ alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 alter table games alter column starts_at drop not null;
 alter table games add column if not exists week int;
+alter table games add column if not exists forfeit boolean not null default false;
 update games set season='Season 1' where season='2027';`;
 const COLS = {
   conferences: ['name','color'],
   teams: ['name','abbr','college','conference_id','division','coach','logo_url','primary_color','secondary_color'],
   players: ['username','display_name','team_id','position','number','rating','avatar_url'],
-  games: ['season','home_id','away_id','starts_at','week','location','type','status','home_score','away_score','recap'],
+  games: ['season','home_id','away_id','starts_at','week','forfeit','location','type','status','home_score','away_score','recap'],
   stats: ['game_id','player_id','team_id',...counting],
   news: ['title','category','author','image_url','body','published_at'],
 };
@@ -134,7 +135,7 @@ app.post('/api/admin/import', async (req, res) => {
       const player_id = r.choice === 'new' ? (await insert(db, 'players', { username: r.username })).id : +r.choice;
       await insert(db, 'stats', { game_id: game.id, player_id, team_id: r.team_id, ...Object.fromEntries(counting.map(c => [c, r[c]])) });
     }
-    await db.query("update games set status='final',home_score=$2,away_score=$3,import_hash=$4,raw_json=$5 where id=$1", [game.id, preview.home, preview.away, game.type === 'test' ? null : parsed.hash, JSON.stringify(parsed.data)]);
+    await db.query("update games set status='final',forfeit=false,home_score=$2,away_score=$3,import_hash=$4,raw_json=$5 where id=$1", [game.id, preview.home, preview.away, game.type === 'test' ? null : parsed.hash, JSON.stringify(parsed.data)]);
     await logIt(db, 'IMPORT game', { game_id: game.id, home: preview.home, away: preview.away, replaced: existing, json: parsed.data });
     return { ...preview, saved: true };
   });
