@@ -14,6 +14,8 @@ create table if not exists games(id serial primary key, season text not null, ho
 create table if not exists stats(id serial primary key, game_id int not null references games on delete cascade, player_id int not null references players, team_id int not null references teams, ${counting.map(c => `${c} int not null default 0${c === 'pm' ? '' : ` check(${c}>=0)`}`).join(', ')}, unique(game_id,player_id));
 create table if not exists news(id serial primary key, title text not null, category text, author text, image_url text, body text not null, published_at timestamptz not null default now());
 create table if not exists log(id serial primary key, at timestamptz default now(), action text, detail jsonb);
+create table if not exists bot_channels(guild_id text, kind text, channel_id text not null, message_id text, primary key(guild_id,kind));
+create table if not exists bot_sent(guild_id text, game_id int references games on delete cascade, starts_at timestamptz, primary key(guild_id,game_id));
 update games set season='Season 1' where season='2027';`;
 const COLS = {
   conferences: ['name','color'],
@@ -130,7 +132,7 @@ app.post('/api/admin/import', async (req, res) => {
 });
 app.post('/api/admin/reset', async (req, res) => {
   checkCode(req);
-  await tx(async db => { await db.query('truncate stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
+  await tx(async db => { await db.query('truncate bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
   res.json({ ok: true });
 });
 app.post('/api/admin/:table', save);
@@ -141,4 +143,7 @@ app.use((err, req, res, next) => {
   const msg = err.code === '23503' ? 'This record is linked to other records, or a linked record is missing.' : status === 500 ? 'Server error' : err.message;
   res.status(status).json({ error: msg });
 });
-pool.query(SCHEMA).then(() => app.listen(PORT, () => console.log('NCPBA on ' + PORT)));
+pool.query(SCHEMA).then(() => app.listen(PORT, () => {
+  console.log('NCPBA on ' + PORT);
+  if (process.env.DISCORD_TOKEN) require('./bot').start(pool).catch(e => console.error('Discord bot failed to start:', e.message));
+}));
