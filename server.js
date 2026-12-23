@@ -16,6 +16,7 @@ create table if not exists news(id serial primary key, title text not null, cate
 create table if not exists log(id serial primary key, at timestamptz default now(), action text, detail jsonb);
 create table if not exists bot_channels(guild_id text, kind text, channel_id text not null, message_id text, primary key(guild_id,kind));
 create table if not exists bot_sent(guild_id text, game_id int references games on delete cascade, starts_at timestamptz, primary key(guild_id,game_id));
+create table if not exists bot_results(guild_id text, game_id int references games on delete cascade, message_id text, body text, primary key(guild_id,game_id));
 update games set season='Season 1' where season='2027';`;
 const COLS = {
   conferences: ['name','color'],
@@ -132,7 +133,7 @@ app.post('/api/admin/import', async (req, res) => {
 });
 app.post('/api/admin/reset', async (req, res) => {
   checkCode(req);
-  await tx(async db => { await db.query('truncate bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
+  await tx(async db => { await db.query('truncate bot_results,bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
   res.json({ ok: true });
 });
 app.post('/api/admin/:table', save);

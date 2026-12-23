@@ -1,7 +1,17 @@
+const key = s => String(s || '').toLowerCase().replace(/university( of)?/g, '').replace(/[^a-z0-9]/g, '');
+// Server emoji (matched by team or college name), then the team name
+function label(emojis, t) {
+  const icon = [t.name, t.college].map(key).filter(Boolean).map(k => emojis.find(e => key(e.name) === k)).find(Boolean);
+  return (icon ? `${icon} ` : '') + t.name.replace(/[*_`~|]/g, '\\$&');
+}
+const points = s => 2 * s.twm + 3 * s.tpm + s.ftm;
+const eff = s => points(s) + s.oreb + s.dreb + s.ast + s.stl + s.blk - (s.twa - s.twm) - (s.tpa - s.tpm) - (s.fta - s.ftm) - s.tov;
+const statLine = s => `${points(s)} PTS · ${s.oreb + s.dreb} REB · ${s.ast} AST · ${s.stl} STL · ${s.blk} BLK\nFG ${s.twm + s.tpm}/${s.twa + s.tpa} · 3PT ${s.tpm}/${s.tpa} · FT ${s.ftm}/${s.fta} · TOV ${s.tov} · +/- ${s.pm}`;
+
 function table(teams, games) {
   const season = [...new Set(games.map(g => g.season))].sort().reverse()[0] || 'Season 1';
   const rows = teams.map(t => {
-    const r = { name: t.name.replace(/`/g, "'"), w: 0, l: 0, diff: 0 };
+    const r = { team: t, w: 0, l: 0, diff: 0 };
     for (const g of games) {
       if (g.season !== season || g.status !== 'final' || !['conference','nonconference'].includes(g.type) || g.home_score == null || g.away_score == null || g.home_score === g.away_score || (g.home_id !== t.id && g.away_id !== t.id)) continue;
       const d = (g.home_score - g.away_score) * (g.home_id === t.id ? 1 : -1);
@@ -10,16 +20,14 @@ function table(teams, games) {
     r.pct = r.w / (r.w + r.l) || 0;
     return r;
   }).sort((a, b) => b.pct - a.pct || b.diff - a.diff);
-  const lines = rows.map((r, i) => `${String(i + 1).padStart(2)}. ${r.name.slice(0, 18).padEnd(18)} ${String(r.w).padStart(2)}-${String(r.l).padEnd(2)} ${r.pct.toFixed(3)}`);
-  while (lines.join('\n').length > 3900) lines.pop();
-  return { season, text: lines.join('\n') || 'No teams yet.' };
+  return { season, rows };
 }
 
 function commands() {
   const { SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType } = require('discord.js');
   const base = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild).setContexts(InteractionContextType.Guild);
   const withChannel = c => c.addChannelOption(o => o.setName('channel').setDescription('Where to post').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement).setRequired(true));
-  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), base('stop-posts', 'Stop automatic league posts')];
+  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), base('stop-posts', 'Stop automatic league posts')];
 }
 
 async function start(pool) {
@@ -27,9 +35,17 @@ async function start(pool) {
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });
   const q = (sql, v) => pool.query(sql, v).then(r => r.rows);
   const embed = () => new EmbedBuilder().setColor(0x0197e5);
-  const standings = async () => {
-    const { season, text } = table(await q('select id,name from teams'), await q('select season,status,type,home_id,away_id,home_score,away_score from games'));
-    return embed().setTitle(`NCPBA standings · ${season}`).setDescription('```\n' + text + '\n```');
+  const icons = async guild => (await client.guilds.fetch(guild)).emojis.fetch();
+  const namer = async guild => {
+    const teams = new Map((await q('select id,name,college from teams')).map(t => [t.id, t])), emojis = await icons(guild);
+    return id => label(emojis, teams.get(id));
+  };
+  const standings = async guild => {
+    const { season, rows } = table(await q('select id,name,college from teams'), await q('select season,status,type,home_id,away_id,home_score,away_score from games'));
+    const emojis = await icons(guild);
+    const lines = rows.map((r, i) => `**${i + 1}.** ${label(emojis, r.team)}  ${r.w}-${r.l} (${r.pct.toFixed(3)})`);
+    while (lines.join('\n').length > 4000) lines.pop();
+    return embed().setTitle(`NCPBA standings · ${season}`).setDescription(lines.join('\n') || 'No teams yet.');
   };
   const setChannel = (guild, kind, channel, message) => q('insert into bot_channels values($1,$2,$3,$4) on conflict(guild_id,kind) do update set channel_id=$3, message_id=$4', [guild, kind, channel, message]);
   const last = new Map();
@@ -44,13 +60,32 @@ async function start(pool) {
     last.set(c.guild_id, msg.id + JSON.stringify(card.data));
   }
   async function announce(c) {
-    const games = await q(`select g.id, g.starts_at, h.name home, a.name away, s.starts_at sent from games g join teams h on h.id=g.home_id join teams a on a.id=g.away_id left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
+    const games = await q(`select g.id, g.starts_at, g.home_id, g.away_id, s.starts_at sent from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
     if (!games.length) return;
-    const channel = await client.channels.fetch(c.channel_id);
+    const channel = await client.channels.fetch(c.channel_id), name = await namer(c.guild_id);
     for (const g of games) {
       const at = Math.floor(g.starts_at.getTime() / 1000);
-      await channel.send({ embeds: [embed().setTitle(g.sent ? 'Game rescheduled' : 'New game scheduled').setDescription(`**${g.away}** at **${g.home}**\n<t:${at}:F> (<t:${at}:R>)`)] });
+      await channel.send({ embeds: [embed().setTitle(g.sent ? 'Game rescheduled' : 'New game scheduled').setDescription(`**${name(g.away_id)}** at **${name(g.home_id)}**\n<t:${at}:F> (<t:${at}:R>)`)] });
       await q('insert into bot_sent select $1,id,starts_at from games where id=$2 on conflict(guild_id,game_id) do update set starts_at=excluded.starts_at', [c.guild_id, g.id]);
+    }
+  }
+  async function results(c) {
+    const games = await q(`select g.id, g.home_id, g.away_id, g.home_score, g.away_score, r.message_id, r.body from games g left join bot_results r on r.game_id=g.id and r.guild_id=$1 where g.status='final' and g.home_score is not null and g.away_score is not null and (r.game_id is null or r.message_id is not null) order by g.starts_at`, [c.guild_id]);
+    if (!games.length) return;
+    const stats = await q('select s.*, p.username, p.display_name from stats s join players p on p.id=s.player_id where s.game_id=any($1)', [games.map(g => g.id)]);
+    let name, channel;
+    for (const g of games) {
+      const winner = g.home_score === g.away_score ? null : g.home_score > g.away_score ? g.home_id : g.away_id;
+      const best = stats.filter(s => s.game_id === g.id && (!winner || s.team_id === winner)).sort((x, y) => eff(y) - eff(x))[0];
+      const body = JSON.stringify([g.away_id, g.away_score, g.home_id, g.home_score, best && [best.player_id, statLine(best)]]);
+      if (body === g.body) continue;
+      name ||= await namer(c.guild_id);
+      channel ||= await client.channels.fetch(c.channel_id);
+      const card = embed().setTitle(g.message_id ? 'Final (corrected)' : 'Final').setDescription(`${name(g.away_id)}  **${g.away_score}**\n${name(g.home_id)}  **${g.home_score}**${winner ? `\n\n🏆 ${name(winner)} wins` : ''}`);
+      if (best) card.addFields({ name: 'Player of the game', value: `**${(best.display_name || best.username).replace(/[*_`~|]/g, '\\$&')}** · ${name(best.team_id)}\n${statLine(best)}` });
+      let msg = g.message_id && await channel.messages.edit(g.message_id, { embeds: [card] }).catch(e => { if (e.code !== 10008) throw e; });
+      if (!msg) msg = await channel.send({ embeds: [card] });
+      await q('insert into bot_results values($1,$2,$3,$4) on conflict(guild_id,game_id) do update set message_id=$3, body=$4', [c.guild_id, g.id, msg.id, body]);
     }
   }
   let busy = false;
@@ -59,8 +94,8 @@ async function start(pool) {
     busy = true;
     try {
       const configs = await q('select * from bot_channels');
-      const card = configs.length && await standings();
-      for (const c of configs) await (c.kind === 'standings' ? refresh(c, card) : announce(c)).catch(e => console.error('Discord', c.guild_id, e.message));
+      const run = async c => c.kind === 'standings' ? refresh(c, await standings(c.guild_id)) : c.kind === 'schedule' ? announce(c) : results(c);
+      for (const c of configs) await run(c).catch(e => console.error('Discord', c.guild_id, e.message));
     } catch (e) { console.error('Discord', e.message); }
     finally { busy = false; }
   }
@@ -73,9 +108,14 @@ async function start(pool) {
       const channel = await client.channels.fetch(i.options.getChannel('channel', true).id);
       if (!channel.permissionsFor(channel.guild.members.me)?.has([P.ViewChannel, P.SendMessages, P.EmbedLinks, P.ReadMessageHistory])) return await i.editReply(`I need View Channel, Send Messages, Embed Links and Read Message History in ${channel}.`);
       if (i.commandName === 'standings') {
-        const msg = await channel.send({ embeds: [await standings()] });
+        const msg = await channel.send({ embeds: [await standings(i.guildId)] });
         await setChannel(i.guildId, 'standings', channel.id, msg.id);
         await i.editReply(`Standings posted in ${channel}. I’ll keep that message updated.`);
+      } else if (i.commandName === 'results-channel') {
+        await q('delete from bot_results where guild_id=$1', [i.guildId]);
+        await q("insert into bot_results(guild_id,game_id) select $1,id from games where status='final'", [i.guildId]);
+        await setChannel(i.guildId, 'results', channel.id, null);
+        await i.editReply(`New final results will be posted in ${channel}.`);
       } else {
         await q('insert into bot_sent select $1,id,starts_at from games on conflict(guild_id,game_id) do update set starts_at=excluded.starts_at', [i.guildId]);
         await setChannel(i.guildId, 'schedule', channel.id, null);
@@ -94,4 +134,4 @@ async function start(pool) {
   });
   await client.login(process.env.DISCORD_TOKEN);
 }
-module.exports = { start, table, commands };
+module.exports = { start, table, label, commands };
