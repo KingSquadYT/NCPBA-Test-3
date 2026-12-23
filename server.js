@@ -17,6 +17,8 @@ create table if not exists log(id serial primary key, at timestamptz default now
 create table if not exists bot_channels(guild_id text, kind text, channel_id text not null, message_id text, primary key(guild_id,kind));
 create table if not exists bot_sent(guild_id text, game_id int references games on delete cascade, starts_at timestamptz, primary key(guild_id,game_id));
 create table if not exists bot_results(guild_id text, game_id int references games on delete cascade, message_id text, body text, primary key(guild_id,game_id));
+alter table games drop constraint if exists games_type_check;
+alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 update games set season='Season 1' where season='2027';`;
 const COLS = {
   conferences: ['name','color'],
@@ -74,7 +76,12 @@ async function save(req, res) {
     const old = id ? (await db.query(`select * from ${table} where id=$1 for update`, [id])).rows[0] : null;
     if (id && !old) fail('Record not found', 404);
     let now = null;
-    if (req.method === 'DELETE') await db.query(`delete from ${table} where id=$1`, [id]);
+    if (req.method === 'DELETE') {
+      const temp = table === 'games' && old.type === 'test' ? (await db.query('select player_id from stats where game_id=$1', [id])).rows.map(r => r.player_id) : [];
+      await db.query(`delete from ${table} where id=$1`, [id]);
+      // Profiles that only existed because of a test import go too
+      if (temp.length) await db.query('delete from players p where id=any($1) and display_name is null and avatar_url is null and not exists(select 1 from stats where player_id=p.id)', [temp]);
+    }
     else if (id) now = (await db.query(`update ${table} set ${Object.keys(o).map((k, i) => `${k}=$${i + 2}`)} where id=$1 returning *`, [id, ...Object.values(o)])).rows[0];
     else now = await insert(db, table, o);
     if (table === 'stats') {
@@ -98,7 +105,7 @@ app.post('/api/admin/import', async (req, res) => {
     if (!game) fail('Select a game');
     if (['canceled','postponed'].includes(game.status)) fail('Change the game status before importing');
     const dup = (await db.query('select id from games where import_hash=$1 and id<>$2', [parsed.hash, game.id])).rows[0];
-    if (dup) fail(`Duplicate: this export is already on game #${dup.id}. Review it on the Schedule page.`, 409);
+    if (dup && game.type !== 'test') fail(`Duplicate: this export is already on game #${dup.id}. Review it on the Schedule page.`, 409);
     const existing = (await db.query('select * from stats where game_id=$1', [game.id])).rows;
     const players = (await db.query('select * from players')).rows;
     const used = new Set();
@@ -125,7 +132,7 @@ app.post('/api/admin/import', async (req, res) => {
       const player_id = r.choice === 'new' ? (await insert(db, 'players', { username: r.username })).id : +r.choice;
       await insert(db, 'stats', { game_id: game.id, player_id, team_id: r.team_id, ...Object.fromEntries(counting.map(c => [c, r[c]])) });
     }
-    await db.query("update games set status='final',home_score=$2,away_score=$3,import_hash=$4,raw_json=$5 where id=$1", [game.id, preview.home, preview.away, parsed.hash, JSON.stringify(parsed.data)]);
+    await db.query("update games set status='final',home_score=$2,away_score=$3,import_hash=$4,raw_json=$5 where id=$1", [game.id, preview.home, preview.away, game.type === 'test' ? null : parsed.hash, JSON.stringify(parsed.data)]);
     await logIt(db, 'IMPORT game', { game_id: game.id, home: preview.home, away: preview.away, replaced: existing, json: parsed.data });
     return { ...preview, saved: true };
   });

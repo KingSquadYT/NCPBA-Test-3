@@ -9,7 +9,7 @@ const eff = s => points(s) + s.oreb + s.dreb + s.ast + s.stl + s.blk - (s.twa - 
 const statLine = s => `${points(s)} PTS · ${s.oreb + s.dreb} REB · ${s.ast} AST · ${s.stl} STL · ${s.blk} BLK\nFG ${s.twm + s.tpm}/${s.twa + s.tpa} · 3PT ${s.tpm}/${s.tpa} · FT ${s.ftm}/${s.fta} · TOV ${s.tov} · +/- ${s.pm}`;
 
 function table(teams, games) {
-  const season = [...new Set(games.map(g => g.season))].sort().reverse()[0] || 'Season 1';
+  const season = [...new Set(games.filter(g => g.type !== 'test').map(g => g.season))].sort().reverse()[0] || 'Season 1';
   const rows = teams.map(t => {
     const r = { team: t, w: 0, l: 0, diff: 0 };
     for (const g of games) {
@@ -60,17 +60,17 @@ async function start(pool) {
     last.set(c.guild_id, msg.id + JSON.stringify(card.data));
   }
   async function announce(c) {
-    const games = await q(`select g.id, g.starts_at, g.home_id, g.away_id, s.starts_at sent from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
+    const games = await q(`select g.id, g.starts_at, g.type, g.home_id, g.away_id, s.starts_at sent from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
     if (!games.length) return;
     const channel = await client.channels.fetch(c.channel_id), name = await namer(c.guild_id);
     for (const g of games) {
       const at = Math.floor(g.starts_at.getTime() / 1000);
-      await channel.send({ embeds: [embed().setTitle(g.sent ? 'Game rescheduled' : 'New game scheduled').setDescription(`**${name(g.away_id)}** at **${name(g.home_id)}**\n<t:${at}:F> (<t:${at}:R>)`)] });
+      await channel.send({ embeds: [embed().setTitle((g.type === 'test' ? 'TEST · ' : '') + (g.sent ? 'Game rescheduled' : 'New game scheduled')).setDescription(`**${name(g.away_id)}** at **${name(g.home_id)}**\n<t:${at}:F> (<t:${at}:R>)`)] });
       await q('insert into bot_sent select $1,id,starts_at from games where id=$2 on conflict(guild_id,game_id) do update set starts_at=excluded.starts_at', [c.guild_id, g.id]);
     }
   }
   async function results(c) {
-    const games = await q(`select g.id, g.home_id, g.away_id, g.home_score, g.away_score, r.message_id, r.body from games g left join bot_results r on r.game_id=g.id and r.guild_id=$1 where g.status='final' and g.home_score is not null and g.away_score is not null and (r.game_id is null or r.message_id is not null) order by g.starts_at`, [c.guild_id]);
+    const games = await q(`select g.id, g.type, g.home_id, g.away_id, g.home_score, g.away_score, r.message_id, r.body from games g left join bot_results r on r.game_id=g.id and r.guild_id=$1 where g.status='final' and g.home_score is not null and g.away_score is not null and (r.game_id is null or r.message_id is not null) order by g.starts_at`, [c.guild_id]);
     if (!games.length) return;
     const stats = await q('select s.*, p.username, p.display_name from stats s join players p on p.id=s.player_id where s.game_id=any($1)', [games.map(g => g.id)]);
     let name, channel;
@@ -81,7 +81,7 @@ async function start(pool) {
       if (body === g.body) continue;
       name ||= await namer(c.guild_id);
       channel ||= await client.channels.fetch(c.channel_id);
-      const card = embed().setTitle(g.message_id ? 'Final (corrected)' : 'Final').setDescription(`${name(g.away_id)}  **${g.away_score}**\n${name(g.home_id)}  **${g.home_score}**${winner ? `\n\n🏆 ${name(winner)} wins` : ''}`);
+      const card = embed().setTitle((g.type === 'test' ? 'TEST · ' : '') + (g.message_id ? 'Final (corrected)' : 'Final')).setDescription(`${name(g.away_id)}  **${g.away_score}**\n${name(g.home_id)}  **${g.home_score}**${winner ? `\n\n🏆 ${name(winner)} wins` : ''}`);
       if (best) card.addFields({ name: 'Player of the game', value: `**${(best.display_name || best.username).replace(/[*_`~|]/g, '\\$&')}** · ${name(best.team_id)}\n${statLine(best)}` });
       let msg = g.message_id && await channel.messages.edit(g.message_id, { embeds: [card] }).catch(e => { if (e.code !== 10008) throw e; });
       if (!msg) msg = await channel.send({ embeds: [card] });

@@ -33,17 +33,22 @@ pages.playoffs = () => {
 };
 const latest = () => {
   const at = id => new Date(by('games', id).starts_at), t = {};
-  [...D.stats].sort((a, b) => at(a.game_id) - at(b.game_id)).forEach(s => t[s.player_id] = s.team_id);
+  D.stats.filter(real).sort((a, b) => at(a.game_id) - at(b.game_id)).forEach(s => t[s.player_id] = s.team_id);
   D.players.forEach(p => p.team_id = t[p.id] ?? null);
 };
 const matchRow = () => `<div class="match"><label>Away<select class="away">${teamOpts()}</select></label><label>Home<select class="home">${teamOpts()}</select></label><label>Date and time<input class="at" type="datetime-local"></label></div>`;
 const seasonBox = () => `<label>Season<input id="sn" value="${e(season || 'Season 1')}"></label>`;
 const views = {
-  '': () => `<h1>League office</h1><div class="grid">${[['schedule','Schedule games','Add a whole week at once'],['import','Enter a result','Import the game export'],['team','Create a team','Logo added for major colleges'],['news','Post news','Write an announcement'],['games','Edit games','Fix times, scores and status'],['stats','Edit stat lines','Correct any number'],['teams','Edit teams','Names, logos and colors'],['players','Edit players','Profiles and positions'],['conferences','Conferences','Add or rename'],['log','Activity log','Recent changes'],['reset','League reset','Erase and start over']].map(([h, t, d]) => `<a class="card tile" href="#admin/${h}"><strong>${t}</strong>${d}</a>`).join('')}</div><p><button data-act="logout">Exit Admin Mode</button></p>`,
+  '': () => `<h1>League office</h1><div class="grid">${[['schedule','Schedule games','Add a whole week at once'],['score','Set final score','No export needed'],['test','Test game','Try the bot safely'],['remove','Remove results','Delete a game and its stats'],['import','Enter a result','Import the game export'],['team','Create a team','Logo added for major colleges'],['news','Post news','Write an announcement'],['games','Edit games','Fix times, scores and status'],['stats','Edit stat lines','Correct any number'],['teams','Edit teams','Names, logos and colors'],['players','Edit players','Profiles and positions'],['conferences','Conferences','Add or rename'],['log','Activity log','Recent changes'],['reset','League reset','Erase and start over']].map(([h, t, d]) => `<a class="card tile" href="#admin/${h}"><strong>${t}</strong>${d}</a>`).join('')}</div><p><button data-act="logout">Exit Admin Mode</button></p>`,
   schedule: () => `<h1>Schedule games</h1><div class="panel">${seasonBox()}<label>Game type<select id="gt"><option>conference</option><option>nonconference</option><option>playoff</option><option>championship</option></select></label><div id="rows">${matchRow()}</div><button data-ui="row">Add another matchup</button> <button data-ui="games">Save schedule</button></div>`,
   team: () => `<h1>Create a team</h1><div class="panel"><div class="card" id="prev"><h2>Team name</h2></div><label>Team name<input id="tn"></label><label>Abbreviation<input id="ta" maxlength="5"></label><label>College<input id="tc" list="cl"></label><datalist id="cl">${Object.keys(COLLEGES).map(c => `<option value="${e(c)}">`).join('')}</datalist><label>Coach<input id="th"></label><label>Logo image link<input id="tl"></label><label>Conference<select id="tf">${options('conferences')}</select></label><label>Primary color<input id="p1" type="color" value="#0197e5"></label><label>Secondary color<input id="p2" type="color" value="#10233f"></label><button data-ui="team">Create team</button></div>`,
   reset: () => `<h1>League reset</h1><div class="panel"><p>This permanently erases every conference, team, player, game, stat, news post and log entry.</p><label>Admin code<input id="code" type="password"></label><button data-ui="reset">Reset the league</button></div>`
 };
+Object.assign(views, {
+  score: () => `<h1>Set final score</h1><div class="panel"><label>Game<select id="sg">${options('games')}</select></label><label>Away score<input id="as" type="number" min="0" inputmode="numeric"></label><label>Home score<input id="hs" type="number" min="0" inputmode="numeric"></label><button data-ui="score">Save final score</button></div>`,
+  test: () => `<h1>Test game</h1><p>Hidden from the public pages, stats and standings. The bot still posts it. Pick a time a few minutes from now.</p><div class="panel">${matchRow()}<button data-ui="test">Schedule test game</button></div>`,
+  remove: () => `<h1>Remove results</h1>${table(['Game','Date','Score',''], D.games.filter(g => done(g) || g.type === 'test').map(g => [e(label('games', g)), when(g.starts_at), done(g) ? `${g.away_score} - ${g.home_score}` : '', `<button data-ui="remove" data-id="${g.id}">Remove</button>`]))}`
+});
 const baseAdmin = pages.admin;
 pages.admin = (a, id) => D.admin && views[a] ? (a ? '<p><a href="#admin">Back to league office</a></p>' : '') + views[a](id) : `<div class="adm">${baseAdmin(a, id)}</div>`;
 
@@ -72,6 +77,23 @@ document.addEventListener('click', async ev => {
       if (!confirm('Erase the whole league? This cannot be undone.')) return;
       await api('admin/reset', 'POST', { code: $('#code').value });
       season = ''; await load(); location.hash = 'admin'; msg = 'League reset';
+    }
+    if (act === 'score') {
+      const id = $('#sg').value, away = $('#as').value, home = $('#hs').value;
+      if (!id || !/^\d+$/.test(away) || !/^\d+$/.test(home) || +away === +home) return toast('Choose a game and enter two different whole-number scores');
+      await api('admin/games/' + id, 'PUT', { status: 'final', away_score: +away, home_score: +home });
+      await load(); msg = 'Final score saved';
+    }
+    if (act === 'test') {
+      const m = $('.match'), away_id = m.querySelector('.away').value, home_id = m.querySelector('.home').value, at = m.querySelector('.at').value;
+      if (!away_id || !home_id || away_id === home_id || !at) return toast('Choose two different teams and a time');
+      await api('admin/games', 'POST', { away_id, home_id, type: 'test', season: season || 'Season 1', starts_at: new Date(at).toISOString() });
+      await load(); msg = 'Test game scheduled';
+    }
+    if (act === 'remove') {
+      if (!confirm('Delete this game, its score and its stats? This cannot be undone.')) return;
+      await api('admin/games/' + b.dataset.id, 'DELETE');
+      await load(); msg = 'Game removed';
     }
     toast(msg);
   } finally { b.disabled = false; }
