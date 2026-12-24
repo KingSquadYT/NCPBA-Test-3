@@ -17,6 +17,8 @@ create table if not exists log(id serial primary key, at timestamptz default now
 create table if not exists bot_channels(guild_id text, kind text, channel_id text not null, message_id text, primary key(guild_id,kind));
 create table if not exists bot_sent(guild_id text, game_id int references games on delete cascade, starts_at timestamptz, primary key(guild_id,game_id));
 create table if not exists bot_results(guild_id text, game_id int references games on delete cascade, message_id text, body text, primary key(guild_id,game_id));
+create table if not exists profiles(discord_id text primary key, name text, avatar text, player_id int references players on delete set null, approved boolean not null default false, bio text, color text);
+create unique index if not exists profiles_player on profiles(player_id) where approved;
 alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 alter table games alter column starts_at drop not null;
@@ -51,10 +53,59 @@ app.post('/api/login', (req, res) => {
   res.set('Set-Cookie', cookie(req, `${exp}.${sign(exp)}`, 28800)).json({ ok: true });
 });
 app.post('/api/logout', (req, res) => res.set('Set-Cookie', cookie(req, '', 0)).json({ ok: true }));
+// Discord sign-in for player profiles
+const { DISCORD_CLIENT_ID: CID, DISCORD_CLIENT_SECRET: CSEC } = process.env;
+const SITE = (process.env.SITE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+const jar = (req, name) => new RegExp(`(?:^|; )${name}=([^;]+)`).exec(req.headers.cookie || '')?.[1] || '';
+const lax = (req, name, v, age) => `${name}=${v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${age}${req.secure ? '; Secure' : ''}`;
+const userId = req => { const [id, exp, mac] = jar(req, 'u').split('.'); return mac && +exp > Date.now() && same(mac, sign(`u:${id}:${exp}`)) ? id : null; };
+const profile = async id => (id && (await pool.query('select * from profiles where discord_id=$1', [id])).rows[0]) || {};
+app.get('/auth/discord', (req, res) => {
+  if (!CID || !CSEC || !SITE) return res.status(503).send('Discord sign-in is not set up yet.');
+  const state = crypto.randomBytes(16).toString('hex');
+  res.set('Set-Cookie', lax(req, 'st', state, 600)).redirect('https://discord.com/oauth2/authorize?' + new URLSearchParams({ client_id: CID, response_type: 'code', redirect_uri: SITE + '/auth/callback', scope: 'identify', state }));
+});
+app.get('/auth/callback', async (req, res) => {
+  const { code, state } = req.query;
+  if (!code || !state || state !== jar(req, 'st')) return res.redirect('/#profile');
+  const token = await (await fetch('https://discord.com/api/oauth2/token', { method: 'POST', body: new URLSearchParams({ client_id: CID, client_secret: CSEC, grant_type: 'authorization_code', code, redirect_uri: SITE + '/auth/callback' }) })).json();
+  const user = token.access_token && await (await fetch('https://discord.com/api/users/@me', { headers: { authorization: `Bearer ${token.access_token}` } })).json();
+  if (!user?.id) return res.status(502).send('Discord sign-in failed. Go back and try again.');
+  await pool.query('insert into profiles(discord_id,name,avatar) values($1,$2,$3) on conflict(discord_id) do update set name=$2, avatar=$3', [user.id, user.global_name || user.username, user.avatar]);
+  const exp = Date.now() + 30 * 86400000;
+  res.set('Set-Cookie', lax(req, 'u', `${user.id}.${exp}.${sign(`u:${user.id}:${exp}`)}`, 2592000)).redirect('/#profile');
+});
+app.get('/api/me', async (req, res) => res.json(await profile(userId(req))));
+app.put('/api/me', async (req, res) => {
+  const id = userId(req), { player_id, bio, color } = req.body || {};
+  if (!id) fail('Sign in with Discord first', 401);
+  if (!/^#[0-9a-f]{6}$/i.test(color)) fail('Pick a color');
+  // Linking a different player needs a fresh admin approval
+  await pool.query('update profiles set approved = approved and player_id is not distinct from $2::int, player_id=$2::int, bio=$3, color=$4 where discord_id=$1', [id, player_id || null, String(bio || '').slice(0, 160), color]);
+  res.json(await profile(id));
+});
+app.post('/api/signout', (req, res) => res.set('Set-Cookie', lax(req, 'u', '', 0)).json({ ok: true }));
+// Roblox headshots, only for names already in the league
+const faces = new Map();
+app.get('/api/avatar/:name', async (req, res) => {
+  const name = req.params.name.toLowerCase();
+  let url = faces.get(name);
+  if (!url) {
+    if (!(await pool.query('select 1 from players where lower(username)=$1 union all select 1 from teams where lower(coach)=$1', [name])).rowCount) return res.sendStatus(404);
+    const found = await (await fetch('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [name] }) })).json();
+    const id = found.data?.[0]?.id;
+    url = id && (await (await fetch(`https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${id}&size=150x150&format=Png`)).json()).data?.[0]?.imageUrl;
+    if (!url) return res.sendStatus(404);
+    faces.set(name, url);
+  }
+  res.set('Cache-Control', 'public, max-age=3600').redirect(url);
+});
 app.get('/api/data', async (req, res) => {
   const out = { admin: authed(req) };
   for (const [t, c] of Object.entries(COLS)) out[t] = (await pool.query(`select id,${c}${t === 'games' ? ',import_hash is not null as imported' : ''} from ${t} order by id`)).rows;
   if (out.admin) out.log = (await pool.query('select * from log order by id desc limit 100')).rows;
+  out.cards = (await pool.query("select player_id, bio, color, case when avatar is not null then 'https://cdn.discordapp.com/avatars/'||discord_id||'/'||avatar||'.png' end as photo from profiles where approved")).rows;
+  if (out.admin) out.profiles = (await pool.query('select discord_id, name, player_id, approved from profiles')).rows;
   res.json(out);
 });
 app.use('/api/admin', (req, res, next) => authed(req) ? next() : res.status(401).json({ error: 'Admin session required' }));
@@ -143,7 +194,12 @@ app.post('/api/admin/import', async (req, res) => {
 });
 app.post('/api/admin/reset', async (req, res) => {
   checkCode(req);
-  await tx(async db => { await db.query('truncate bot_results,bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
+  await tx(async db => { await db.query('truncate profiles,bot_results,bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
+  res.json({ ok: true });
+});
+app.post('/api/admin/profile', async (req, res) => {
+  const { id, approve } = req.body || {};
+  await pool.query(approve ? 'update profiles set approved=true where discord_id=$1' : 'update profiles set player_id=null, approved=false where discord_id=$1', [id]);
   res.json({ ok: true });
 });
 app.post('/api/admin/:table', save);
