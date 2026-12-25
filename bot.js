@@ -29,7 +29,7 @@ function commands() {
   const base = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild).setContexts(InteractionContextType.Guild);
   const withChannel = c => c.addChannelOption(o => o.setName('channel').setDescription('Where to post').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement).setRequired(true));
   const link = new SlashCommandBuilder().setName('link').setDescription('Link your Roblox account').setContexts(InteractionContextType.Guild).addStringOption(o => o.setName('username').setDescription('Your Roblox username').setRequired(true));
-  return [link, withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
+  return [link, withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('admin-link', 'Link a member’s Roblox account for them').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)).addStringOption(o => o.setName('username').setDescription('Their Roblox username').setRequired(true)), base('admin-unlink', 'Remove a member’s Roblox link').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
 async function start(pool) {
@@ -175,7 +175,8 @@ async function start(pool) {
     const names = new Set((await q('select name,college from teams')).flatMap(t => [t.name, t.college].map(key)).filter(Boolean));
     return [...(await guild.roles.fetch()).values()].filter(r => r.id !== freeId && names.has(roleKey(r)));
   };
-  const loaded = new Set();
+  const loads = new Map(); // one shared member download per server
+  const loadMembers = guild => loads.get(guild.id) || loads.set(guild.id, guild.members.fetch().catch(e => { loads.delete(guild.id); throw e; })).get(guild.id);
   let syncing = false;
   async function syncRoles() {
     if (syncing) return;
@@ -184,7 +185,7 @@ async function start(pool) {
       for (const c of await q("select * from bot_channels where kind='freeagent'")) {
         try {
           const guild = await client.guilds.fetch(c.guild_id);
-          if (!loaded.has(guild.id)) { await guild.members.fetch(); loaded.add(guild.id); }
+          await loadMembers(guild);
           const teamRoles = await teamRolesFor(guild, c.channel_id);
           if (!teamRoles.length) continue; // never mark everyone a free agent when no team roles match
           for (const m of guild.members.cache.values()) {
@@ -211,7 +212,7 @@ async function start(pool) {
       for (const l of links) {
         try {
           const guild = await client.guilds.fetch(l.guild_id || client.guilds.cache.first()?.id);
-          if (!loaded.has(guild.id)) { await guild.members.fetch(); loaded.add(guild.id); }
+          await loadMembers(guild);
           const names = [...(guild.members.cache.get(l.discord_id)?.roles.cache.values() || [])].map(roleKey);
           const team = teams.find(t => [t.name, t.college].map(key).filter(Boolean).some(n => names.includes(n)));
           await q('update players set linked=true, role_team=$2 where lower(username)=lower($1)', [l.roblox, team?.id ?? null]);
@@ -222,6 +223,27 @@ async function start(pool) {
       await q('insert into profiles(discord_id,name,player_id,approved) select l.discord_id,l.name,p.id,true from links l join players p on lower(p.username)=lower(l.roblox) on conflict(discord_id) do update set player_id=excluded.player_id, approved=true');
     } catch (e) { console.error('Discord links', e.message); }
     finally { linking = false; }
+  }
+  let marking = false;
+  async function syncMarks() {
+    if (marking) return;
+    marking = true;
+    try {
+      const linked = new Set((await q('select discord_id from links')).map(l => l.discord_id));
+      for (const guild of client.guilds.cache.values()) {
+        const roles = await guild.roles.fetch();
+        const yes = roles.find(r => roleKey(r) === 'linked'), no = roles.find(r => roleKey(r) === 'unlinked');
+        if (!yes && !no) continue;
+        await loadMembers(guild);
+        for (const m of guild.members.cache.values()) {
+          if (m.user.bot || m.pending) continue;
+          for (const [role, want] of [[yes, linked.has(m.id)], [no, !linked.has(m.id)]]) {
+            if (role && m.roles.cache.has(role.id) !== want) await (want ? m.roles.add(role) : m.roles.remove(role));
+          }
+        }
+      }
+    } catch (e) { console.error('Discord link roles', e.message); }
+    finally { marking = false; }
   }
   const yesNo = (step, name) => [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`link:${step}:${name}`).setLabel('Yes').setStyle(ButtonStyle.Success), new ButtonBuilder().setCustomId('link:0').setLabel('No').setStyle(ButtonStyle.Danger))];
   async function linkProblem(user, name) {
@@ -250,7 +272,7 @@ async function start(pool) {
     if (!message) {
       const [row] = await q('insert into links values($1,$2,$3,$4) on conflict do nothing returning roblox', [i.user.id, name, i.guildId, i.user.globalName || i.user.username]);
       message = row ? `Linked to \`${name}\`. Your team follows your Discord role.` : 'That account was just linked. Try again.';
-      if (row) syncLinks();
+      if (row) { syncLinks(); syncMarks(); }
     }
     return i.editReply({ content: message, components: [] });
   }
@@ -262,6 +284,21 @@ async function start(pool) {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
       if (i.commandName === 'stop-posts') { await q('delete from bot_channels where guild_id=$1', [i.guildId]); return await i.editReply('Automatic posts stopped.'); }
       if (i.commandName === 'link') return await startLink(i);
+      if (i.commandName === 'admin-link') {
+        const user = i.options.getUser('user', true), name = i.options.getString('username', true).trim();
+        if (user.bot || !/^\w{3,20}$/.test(name)) return await i.editReply('Pick a member and a valid Roblox username.');
+        await q('delete from links where discord_id=$1 or lower(roblox)=lower($2)', [user.id, name]);
+        await q('insert into links values($1,$2,$3,$4)', [user.id, name, i.guildId, user.globalName || user.username]);
+        syncLinks(); syncMarks();
+        return await i.editReply(`Linked ${user} to \`${name}\`. This replaces any earlier link for either of them.`);
+      }
+      if (i.commandName === 'admin-unlink') {
+        const user = i.options.getUser('user', true);
+        const removed = await q('delete from links where discord_id=$1 returning roblox', [user.id]);
+        await q('update profiles set player_id=null, approved=false where discord_id=$1', [user.id]);
+        syncLinks(); syncMarks();
+        return await i.editReply(removed.length ? `Unlinked ${user}.` : `${user} wasn’t linked.`);
+      }
       if (i.commandName === 'set-week') {
         const week = i.options.getInteger('week', true);
         await setChannel(i.guildId, 'week', String(week), null);
@@ -311,7 +348,7 @@ async function start(pool) {
   client.once(Events.ClientReady, async () => {
     try { await client.application.commands.set(commands()); console.log('Discord bot online'); }
     catch (e) { console.error('Discord commands', e.message); }
-    const loop = () => { tick(); syncRoles(); syncLinks(); };
+    const loop = () => { tick(); syncRoles(); syncLinks(); syncMarks(); };
     loop(); setInterval(loop, 30000);
   });
   await client.login(process.env.DISCORD_TOKEN);

@@ -136,7 +136,7 @@ removeEventListener('hashchange', render);
 render = function () {
   latest();
   const [page = 'home', a, b] = location.hash.slice(1).split('/');
-  $('#nav').innerHTML = ['home','schedule','standings','teams','players','stats','playoffs','news','admin'].map(p => `<a class="${p === (page || 'home') ? 'on' : ''}" href="#${p}">${p === 'admin' ? 'Admin Mode' : p[0].toUpperCase() + p.slice(1)}</a>`).join('');
+  $('#nav').innerHTML = ['home','schedule','standings','teams','stats','playoffs','news','admin'].map(p => `<a class="${p === (page || 'home') ? 'on' : ''}" href="#${p}">${p === 'admin' ? 'Admin Mode' : p[0].toUpperCase() + p.slice(1)}</a>`).join('');
   $('#main').innerHTML = (pages[page] || pages.home)(a || '', b);
 };
 addEventListener('hashchange', render);
