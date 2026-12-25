@@ -22,6 +22,9 @@ create unique index if not exists profiles_player on profiles(player_id) where a
 create table if not exists jerseys(id serial primary key, name text not null check(length(name)<=100), code text not null check(length(code)<=1000));
 create table if not exists courts(id serial primary key, name text not null check(length(name)<=100), code text not null check(length(code)<=1000));
 create table if not exists settings(key text primary key, value text not null);
+alter table bot_sent add column if not exists message_id text;
+alter table bot_sent add column if not exists streamer text;
+alter table bot_sent add column if not exists referee text;
 alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 alter table games alter column starts_at drop not null;

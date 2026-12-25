@@ -4,6 +4,7 @@ function label(emojis, t) {
   const icon = [t.name, t.college].map(key).filter(Boolean).map(k => emojis.find(e => key(e.name) === k)).find(Boolean);
   return (icon ? `${icon} ` : '') + t.name.replace(/[*_`~|]/g, '\\$&');
 }
+const roleKey = r => key(r.name.split('|').pop()); // allows roles like “NCPBA | Michigan”
 const points = s => 2 * s.twm + 3 * s.tpm + s.ftm;
 const eff = s => points(s) + s.oreb + s.dreb + s.ast + s.stl + s.blk - (s.twa - s.twm) - (s.tpa - s.tpm) - (s.fta - s.ftm) - s.tov;
 const statLine = s => `${points(s)} PTS · ${s.oreb + s.dreb} REB · ${s.ast} AST · ${s.stl} STL · ${s.blk} BLK\nFG ${s.twm + s.tpm}/${s.twa + s.tpa} · 3PT ${s.tpm}/${s.tpa} · FT ${s.ftm}/${s.fta} · TOV ${s.tov} · +/- ${s.pm}`;
@@ -31,7 +32,7 @@ function commands() {
 }
 
 async function start(pool) {
-  const { Client, Events, GatewayIntentBits, PermissionFlagsBits: P, MessageFlags, EmbedBuilder } = require('discord.js');
+  const { Client, Events, GatewayIntentBits, PermissionFlagsBits: P, MessageFlags, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
   const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
   const q = (sql, v) => pool.query(sql, v).then(r => r.rows);
   const embed = () => new EmbedBuilder().setColor(0x0197e5);
@@ -94,15 +95,49 @@ async function start(pool) {
     await setChannel(c.guild_id, c.kind, c.channel_id, kept.join(','));
     last.set(c.guild_id + c.kind, kept.join(',') + body);
   }
+  async function gameCard(guildId, gameId, claims = {}, moved = false) {
+    const [g] = await q('select season,type,starts_at,home_id,away_id from games where id=$1', [gameId]);
+    const teams = await q('select id,name,college from teams where id in ($1,$2)', [g.away_id, g.home_id]);
+    const guild = await client.guilds.fetch(guildId), emojis = await guild.emojis.fetch(), roles = await guild.roles.fetch();
+    const sides = [g.away_id, g.home_id].map(id => {
+      const t = teams.find(x => x.id === id), names = [t.name, t.college].map(key).filter(Boolean);
+      const role = roles.find(r => names.includes(roleKey(r))), icon = emojis.find(x => names.includes(key(x.name)));
+      return { role: role?.id, text: `${icon ? `${icon} ` : ''}${role ? `<@&${role.id}>` : `**${t.name}**`}` };
+    });
+    const at = Math.floor(g.starts_at.getTime() / 1000), who = id => id ? `<@${id}>` : 'None';
+    const site = (process.env.SITE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, ''), logo = site ? `${site}/logo.png` : undefined;
+    const card = embed().setAuthor({ name: `★ NCPBA ★ | ${g.season.replace(/season\s*/i, 'S')}`, iconURL: logo })
+      .setDescription(`## ⏰ <t:${at}:t>\n${sides[0].text} **vs**\n${sides[1].text} @\n<t:${at}:F> · <t:${at}:R>\n\n> 📷 **Streamer:** ${who(claims.streamer)}\n> 😮‍💨 **Referee:** ${who(claims.referee)}`);
+    if (logo) card.setThumbnail(logo);
+    const title = [g.type === 'test' && 'TEST GAME', moved && 'Rescheduled'].filter(Boolean).join(' · ');
+    if (title) card.setTitle(title);
+    const button = (kind, text, emoji) => new ButtonBuilder().setCustomId(`claim:${kind}:${gameId}`).setLabel(text).setEmoji(emoji).setStyle(ButtonStyle.Primary);
+    const ids = sides.map(s => s.role).filter(Boolean);
+    return { content: ids.map(id => `<@&${id}>`).join(' '), embeds: [card], components: [new ActionRowBuilder().addComponents(button('streamer', 'Streamer', '🎥'), button('referee', 'Referee', '😮‍💨'))], allowedMentions: { roles: ids } };
+  }
   async function announce(c) {
-    const games = await q(`select g.id, g.starts_at, g.type, g.home_id, g.away_id, s.starts_at sent from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
+    const games = await q(`select g.id, s.starts_at sent, s.message_id message from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
     if (!games.length) return;
-    const channel = await client.channels.fetch(c.channel_id), name = await namer(c.guild_id);
+    const channel = await client.channels.fetch(c.channel_id);
     for (const g of games) {
-      const at = Math.floor(g.starts_at.getTime() / 1000);
-      await channel.send({ embeds: [embed().setTitle((g.type === 'test' ? 'TEST · ' : '') + (g.sent ? 'Game rescheduled' : 'New game scheduled')).setDescription(`**${name(g.away_id)}** at **${name(g.home_id)}**\n<t:${at}:F> (<t:${at}:R>)`)] });
-      await q('insert into bot_sent select $1,id,starts_at from games where id=$2 on conflict(guild_id,game_id) do update set starts_at=excluded.starts_at', [c.guild_id, g.id]);
+      if (g.message) await channel.messages.delete(g.message).catch(() => {});
+      const msg = await channel.send(await gameCard(c.guild_id, g.id, {}, !!g.sent));
+      // A new time clears earlier claims
+      await q('insert into bot_sent(guild_id,game_id,starts_at,message_id) select $1,id,starts_at,$3 from games where id=$2 on conflict(guild_id,game_id) do update set starts_at=excluded.starts_at, message_id=excluded.message_id, streamer=null, referee=null', [c.guild_id, g.id, msg.id]);
     }
+  }
+  async function claim(i) {
+    const [, kind, gameId] = i.customId.split(':');
+    if (kind !== 'streamer' && kind !== 'referee') return;
+    await i.deferReply({ flags: MessageFlags.Ephemeral });
+    if (!i.member.roles.cache.some(r => r.name.trim().toLowerCase() === kind)) return i.editReply(`You need the ${kind === 'streamer' ? 'Streamer' : 'Referee'} role to claim this.`);
+    if (!(await q("select 1 from games where id=$1 and status='scheduled'", [gameId])).length) return i.editReply('This game is no longer open for claims.');
+    // Claims a free spot, or releases it if it is already yours
+    const [row] = await q(`update bot_sent set ${kind}=case when ${kind} is null then $3 end where guild_id=$1 and game_id=$2 and message_id=$4 and (${kind} is null or ${kind}=$3) returning streamer, referee`, [i.guildId, gameId, i.user.id, i.message.id]);
+    if (!row) return i.editReply('Someone else already has that spot, or this post is out of date.');
+    const { embeds } = await gameCard(i.guildId, gameId, row, !!i.message.embeds[0]?.title?.includes('Rescheduled'));
+    await i.message.edit({ embeds });
+    return i.editReply(row[kind] ? `You claimed ${kind} for this game. Press the button again to drop it.` : 'Your claim was removed.');
   }
   async function results(c) {
     const games = await q(`select g.id, g.type, g.forfeit, g.home_id, g.away_id, g.home_score, g.away_score, r.message_id, r.body from games g left join bot_results r on r.game_id=g.id and r.guild_id=$1 where g.status='final' and g.home_score is not null and g.away_score is not null and (r.game_id is null or r.message_id is not null) order by g.starts_at`, [c.guild_id]);
@@ -137,7 +172,7 @@ async function start(pool) {
 
   const teamRolesFor = async (guild, freeId) => {
     const names = new Set((await q('select name,college from teams')).flatMap(t => [t.name, t.college].map(key)).filter(Boolean));
-    return [...(await guild.roles.fetch()).values()].filter(r => r.id !== freeId && names.has(key(r.name)));
+    return [...(await guild.roles.fetch()).values()].filter(r => r.id !== freeId && names.has(roleKey(r)));
   };
   const loaded = new Set();
   let syncing = false;
@@ -163,6 +198,7 @@ async function start(pool) {
   }
 
   client.on(Events.InteractionCreate, async i => {
+    if (i.isButton()) return claim(i).catch(e => console.error('Discord claim', e.message));
     if (!i.isChatInputCommand()) return;
     try {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
