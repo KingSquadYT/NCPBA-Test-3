@@ -37,10 +37,28 @@ pages.team = id => {
 };
 const oldPlayer = pages.player;
 pages.player = id => { const p = by('players', id); return (p.username ? face(p.username) : '') + oldPlayer(id); };
-if (new Date().getMonth() === 11) for (let n = 0; n < 24; n++) {
-  const f = document.createElement('i');
-  f.className = 'flake'; f.textContent = '❄'; f.setAttribute('aria-hidden', 'true');
-  f.style.cssText = `left:${Math.random() * 100}%;font-size:${8 + Math.random() * 14}px;animation-duration:${8 + Math.random() * 10}s;animation-delay:-${Math.random() * 18}s`;
-  document.body.append(f);
+const SETTINGS = [{ key: 'snow', name: 'Christmas snow', on: () => D.settings.snow ? D.settings.snow === 'on' : new Date().getMonth() === 11 }];
+function syncSnow() {
+  if (!SETTINGS[0].on()) return document.querySelectorAll('.flake').forEach(f => f.remove());
+  if (document.querySelector('.flake')) return;
+  for (let n = 0; n < 24; n++) {
+    const f = document.createElement('i');
+    f.className = 'flake'; f.textContent = '❄'; f.setAttribute('aria-hidden', 'true');
+    f.style.cssText = `left:${Math.random() * 100}%;font-size:${8 + Math.random() * 14}px;animation-duration:${8 + Math.random() * 10}s;animation-delay:-${Math.random() * 18}s`;
+    document.body.append(f);
+  }
 }
+FIELDS.jerseys = FIELDS.courts = 'name code';
+views.settings = () => `<h1>Site settings</h1><div class="panel">${SETTINGS.map(s => `<p><b>${s.name}</b> is ${s.on() ? 'on' : 'off'} for everyone. <button data-set="${s.key}" data-value="${s.on() ? 'off' : 'on'}">Turn ${s.on() ? 'off' : 'on'}</button></p>`).join('')}</div>`;
+const leagueOffice = views[''];
+views[''] = () => leagueOffice().replace('<div class="grid">', '<div class="grid">' + [['jerseys', 'Jerseys', 'Codes for Discord'], ['courts', 'Court codes', 'Codes for Discord'], ['settings', 'Site settings', 'Snow and more']].map(([page, title, text]) => `<a class="card tile" href="#admin/${page}"><strong>${title}</strong>${text}</a>`).join(''));
+document.addEventListener('click', async ev => {
+  const { set, value } = ev.target.dataset;
+  if (!set) return;
+  await api('admin/settings', 'POST', { key: set, value }); await load(); toast('Setting saved');
+});
+const drawBeforeSnow = render;
+removeEventListener('hashchange', drawBeforeSnow);
+render = () => { drawBeforeSnow(); syncSnow(); };
+addEventListener('hashchange', render);
 if (D) render();

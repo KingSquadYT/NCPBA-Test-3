@@ -19,6 +19,9 @@ create table if not exists bot_sent(guild_id text, game_id int references games 
 create table if not exists bot_results(guild_id text, game_id int references games on delete cascade, message_id text, body text, primary key(guild_id,game_id));
 create table if not exists profiles(discord_id text primary key, name text, avatar text, player_id int references players on delete set null, approved boolean not null default false, bio text, color text);
 create unique index if not exists profiles_player on profiles(player_id) where approved;
+create table if not exists jerseys(id serial primary key, name text not null check(length(name)<=100), code text not null check(length(code)<=1000));
+create table if not exists courts(id serial primary key, name text not null check(length(name)<=100), code text not null check(length(code)<=1000));
+create table if not exists settings(key text primary key, value text not null);
 alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 alter table games alter column starts_at drop not null;
@@ -31,6 +34,8 @@ const COLS = {
   players: ['username','display_name','team_id','position','number','rating','avatar_url'],
   games: ['season','home_id','away_id','starts_at','week','forfeit','location','type','status','home_score','away_score','recap'],
   stats: ['game_id','player_id','team_id',...counting],
+  jerseys: ['name','code'],
+  courts: ['name','code'],
   news: ['title','category','author','image_url','body','published_at'],
 };
 const app = express();
@@ -106,6 +111,8 @@ app.get('/api/data', async (req, res) => {
   if (out.admin) out.log = (await pool.query('select * from log order by id desc limit 100')).rows;
   out.cards = (await pool.query("select player_id, bio, color, case when avatar is not null then 'https://cdn.discordapp.com/avatars/'||discord_id||'/'||avatar||'.png' end as photo from profiles where approved")).rows;
   if (out.admin) out.profiles = (await pool.query('select discord_id, name, player_id, approved from profiles')).rows;
+  if (!out.admin) out.jerseys = out.courts = []; // codes are shared through Discord only
+  out.settings = Object.fromEntries((await pool.query('select key,value from settings')).rows.map(r => [r.key, r.value]));
   res.json(out);
 });
 app.use('/api/admin', (req, res, next) => authed(req) ? next() : res.status(401).json({ error: 'Admin session required' }));
@@ -195,6 +202,14 @@ app.post('/api/admin/import', async (req, res) => {
 app.post('/api/admin/reset', async (req, res) => {
   checkCode(req);
   await tx(async db => { await db.query('truncate profiles,bot_results,bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
+  res.json({ ok: true });
+});
+const SETTINGS = { snow: ['on', 'off'] }; // add new site settings here
+app.post('/api/admin/settings', async (req, res) => {
+  const { key, value } = req.body || {};
+  if (!Object.hasOwn(SETTINGS, key) || !SETTINGS[key].includes(value)) fail('Unknown setting');
+  await pool.query('insert into settings values($1,$2) on conflict(key) do update set value=$2', [key, value]);
+  await logIt(pool, 'SETTING', { key, value });
   res.json({ ok: true });
 });
 app.post('/api/admin/profile', async (req, res) => {

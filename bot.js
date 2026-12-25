@@ -27,7 +27,7 @@ function commands() {
   const { SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType } = require('discord.js');
   const base = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild).setContexts(InteractionContextType.Guild);
   const withChannel = c => c.addChannelOption(o => o.setName('channel').setDescription('Where to post').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement).setRequired(true));
-  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
+  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
 async function start(pool) {
@@ -56,6 +56,19 @@ async function start(pool) {
     while (lines.join('\n').length > 4000) lines.pop();
     return embed().setTitle(`Week ${week}: games to be scheduled`).setDescription(lines.join('\n') || (games.length ? 'Every game this week has a time or a result.' : 'No games are on the schedule for this week.'));
   };
+  const listCards = async (kind, guild) => { // kind is 'jerseys' or 'courts'
+    const items = await q(`select name, code from ${kind} order by name`), emojis = [...(await icons(guild)).values()];
+    const pages = [''];
+    for (const item of items) {
+      const k = key(item.name);
+      const icon = emojis.filter(em => key(em.name).length > 2 && k.startsWith(key(em.name))).sort((x, y) => y.name.length - x.name.length)[0];
+      const entry = `${icon ? `${icon} ` : ''}**${item.name.replace(/[*_`~|]/g, '\\$&')}**\n\`${item.code.replace(/`/g, "'")}\`\n\n`;
+      if (pages.at(-1).length + entry.length > 3900) pages.push('');
+      pages[pages.length - 1] += entry;
+    }
+    const title = kind === 'jerseys' ? 'Jersey codes' : 'Court codes';
+    return pages.map((text, n) => embed().setTitle(n ? `${title} (continued)` : title).setDescription(text ? `On your phone, tap a code to copy it.\n\n${text}` : 'Nothing added yet.'));
+  };
   const setChannel = (guild, kind, channel, message) => q('insert into bot_channels values($1,$2,$3,$4) on conflict(guild_id,kind) do update set channel_id=$3, message_id=$4', [guild, kind, channel, message]);
   const last = new Map();
 
@@ -67,6 +80,19 @@ async function start(pool) {
     if (!msg) msg = await channel.send({ embeds: [card] });
     await setChannel(c.guild_id, c.kind, c.channel_id, msg.id);
     last.set(c.guild_id + c.kind, msg.id + JSON.stringify(card.data));
+  }
+  async function refreshList(c) {
+    const cards = await listCards(c.kind, c.guild_id), body = JSON.stringify(cards.map(x => x.data));
+    if (last.get(c.guild_id + c.kind) === c.message_id + body) return;
+    const channel = await client.channels.fetch(c.channel_id), ids = c.message_id ? c.message_id.split(',') : [], kept = [];
+    for (let n = 0; n < cards.length; n++) {
+      let msg = ids[n] && await channel.messages.edit(ids[n], { embeds: [cards[n]] }).catch(e => { if (e.code !== 10008) throw e; });
+      if (!msg) msg = await channel.send({ embeds: [cards[n]] });
+      kept.push(msg.id);
+    }
+    for (const id of ids.slice(cards.length)) await channel.messages.delete(id).catch(() => {});
+    await setChannel(c.guild_id, c.kind, c.channel_id, kept.join(','));
+    last.set(c.guild_id + c.kind, kept.join(',') + body);
   }
   async function announce(c) {
     const games = await q(`select g.id, g.starts_at, g.type, g.home_id, g.away_id, s.starts_at sent from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
@@ -103,7 +129,7 @@ async function start(pool) {
     busy = true;
     try {
       const configs = await q("select * from bot_channels where kind not in ('freeagent','week')");
-      const run = async c => c.kind === 'standings' ? refresh(c, await standings(c.guild_id)) : c.kind === 'unscheduled' ? refresh(c, await unscheduled(c.guild_id)) : c.kind === 'schedule' ? announce(c) : results(c);
+      const run = async c => c.kind === 'jerseys' || c.kind === 'courts' ? refreshList(c) : c.kind === 'standings' ? refresh(c, await standings(c.guild_id)) : c.kind === 'unscheduled' ? refresh(c, await unscheduled(c.guild_id)) : c.kind === 'schedule' ? announce(c) : results(c);
       for (const c of configs) await run(c).catch(e => console.error('Discord', c.guild_id, e.message));
     } catch (e) { console.error('Discord', e.message); }
     finally { busy = false; }
@@ -157,6 +183,12 @@ async function start(pool) {
       }
       const channel = await client.channels.fetch(i.options.getChannel('channel', true).id);
       if (!channel.permissionsFor(channel.guild.members.me)?.has([P.ViewChannel, P.SendMessages, P.EmbedLinks, P.ReadMessageHistory])) return await i.editReply(`I need View Channel, Send Messages, Embed Links and Read Message History in ${channel}.`);
+      const list = { 'jersey-channel': 'jerseys', 'court-codes-channel': 'courts' }[i.commandName];
+      if (list) {
+        await setChannel(i.guildId, list, channel.id, null);
+        await refreshList({ guild_id: i.guildId, kind: list, channel_id: channel.id });
+        return await i.editReply(`Posted in ${channel}. Edit the codes in Admin Mode and I’ll update it.`);
+      }
       if (i.commandName === 'standings') {
         const msg = await channel.send({ embeds: [await standings(i.guildId)] });
         await setChannel(i.guildId, 'standings', channel.id, msg.id);
