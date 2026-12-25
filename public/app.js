@@ -54,7 +54,7 @@ function totals(list) {
 }
 const HEAD = ['GP','PTS','PPG','REB','RPG','AST','APG','STL','SPG','BLK','BPG','FG%','3PM','3P%','FT%','TOV','PF','+/-'];
 const line = t => { const per = n => (n / (t.gp || 1)).toFixed(1), reb = t.oreb + t.dreb; return [t.gp, pts(t), per(pts(t)), reb, per(reb), t.ast, per(t.ast), t.stl, per(t.stl), t.blk, per(t.blk), pct(t.twm + t.tpm, t.twa + t.tpa), t.tpm, pct(t.tpm, t.tpa), pct(t.ftm, t.fta), t.tov, t.fouls, t.pm]; };
-const leaders = list => table(['Player','Stars','Team', ...HEAD], list.map(p => [p, totals(seasonStats().filter(s => s.player_id === p.id))]).filter(x => x[1].gp).sort((a, b) => pts(b[1]) / b[1].gp - pts(a[1]) / a[1].gp).map(([p, t]) => [player(p), stars(p.id), team(p.team_id), ...line(t)]));
+const leaders = list => table(['Player','Stars','Team', ...HEAD], list.map(p => [p, totals(seasonStats().filter(s => s.player_id === p.id))]).filter(x => x[1].gp || x[0].linked).sort((a, b) => pts(b[1]) / (b[1].gp || 1) - pts(a[1]) / (a[1].gp || 1)).map(([p, t]) => [player(p), stars(p.id), team(p.team_id), ...line(t)]));
 const eff = s => pts(s) + s.oreb + s.dreb + s.ast + s.stl + s.blk - (s.twa - s.twm) - (s.tpa - s.tpm) - (s.fta - s.ftm) - s.tov;
 function stars(id) {
   const all = seasonStats(), mine = all.filter(s => s.player_id === id);

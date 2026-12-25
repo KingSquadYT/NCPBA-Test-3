@@ -58,7 +58,7 @@ document.addEventListener('pointermove', ev => {
 function decorate() {
   const page = location.hash.slice(1).split('/')[0];
   $('#nav').insertAdjacentHTML('beforeend', `<a class="${page === 'profile' ? 'on' : ''}" href="#profile">Profile</a>`);
-  document.querySelectorAll('main > *, main .grid > *, .teamgrid > *').forEach((el, i) => { el.style.setProperty('--i', Math.min(i, 12)); el.classList.add('pop'); });
+  document.querySelectorAll('main > *, main .grid > *, .teamgrid > *, .board > *').forEach((el, i) => { el.style.setProperty('--i', Math.min(i, 12)); el.classList.add('pop'); });
   document.querySelectorAll('[data-n]').forEach(el => {
     const start = performance.now();
     const step = now => { const k = Math.max(0, Math.min((now - start) / 900, 1)); el.textContent = Math.round(el.dataset.n * k); if (k < 1) requestAnimationFrame(step); };

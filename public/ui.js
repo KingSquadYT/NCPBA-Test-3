@@ -34,7 +34,7 @@ pages.playoffs = () => {
 const latest = () => {
   const at = id => new Date(by('games', id).starts_at), t = {};
   D.stats.filter(real).sort((a, b) => at(a.game_id) - at(b.game_id)).forEach(s => t[s.player_id] = s.team_id);
-  D.players.forEach(p => p.team_id = t[p.id] ?? null);
+  D.players.forEach(p => p.team_id = p.linked ? p.role_team : t[p.id] ?? null);
 };
 const matchRow = () => `<div class="match"><label>Away<select class="away">${teamOpts()}</select></label><label>Home<select class="home">${teamOpts()}</select></label><label>Date and time (optional)<input class="at" type="datetime-local"></label></div>`;
 const seasonBox = () => `<label>Season<input id="sn" value="${e(season || 'Season 1')}"></label>`;

@@ -25,6 +25,11 @@ create table if not exists settings(key text primary key, value text not null);
 alter table bot_sent add column if not exists message_id text;
 alter table bot_sent add column if not exists streamer text;
 alter table bot_sent add column if not exists referee text;
+alter table players add column if not exists linked boolean not null default false;
+alter table players add column if not exists role_team int references teams on delete set null;
+create table if not exists links(discord_id text primary key, roblox text not null, guild_id text, name text);
+create unique index if not exists links_roblox on links(lower(roblox));
+insert into links(discord_id,roblox,name) select f.discord_id,p.username,f.name from profiles f join players p on p.id=f.player_id where f.approved on conflict do nothing;
 alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 alter table games alter column starts_at drop not null;
@@ -34,7 +39,7 @@ update games set season='Season 1' where season='2027';`;
 const COLS = {
   conferences: ['name','color'],
   teams: ['name','abbr','college','conference_id','division','coach','logo_url','primary_color','secondary_color'],
-  players: ['username','display_name','team_id','position','number','rating','avatar_url'],
+  players: ['linked','role_team','username','display_name','team_id','position','number','rating','avatar_url'],
   games: ['season','home_id','away_id','starts_at','week','forfeit','location','type','status','home_score','away_score','recap'],
   stats: ['game_id','player_id','team_id',...counting],
   jerseys: ['name','code'],
@@ -218,6 +223,7 @@ app.post('/api/admin/settings', async (req, res) => {
 app.post('/api/admin/profile', async (req, res) => {
   const { id, approve } = req.body || {};
   await pool.query(approve ? 'update profiles set approved=true where discord_id=$1' : 'update profiles set player_id=null, approved=false where discord_id=$1', [id]);
+  await pool.query(approve ? 'insert into links(discord_id,roblox,name) select f.discord_id,p.username,f.name from profiles f join players p on p.id=f.player_id where f.discord_id=$1 on conflict do nothing' : 'delete from links where discord_id=$1', [id]);
   res.json({ ok: true });
 });
 app.post('/api/admin/:table', save);

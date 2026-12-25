@@ -28,7 +28,8 @@ function commands() {
   const { SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType } = require('discord.js');
   const base = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild).setContexts(InteractionContextType.Guild);
   const withChannel = c => c.addChannelOption(o => o.setName('channel').setDescription('Where to post').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement).setRequired(true));
-  return [withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
+  const link = new SlashCommandBuilder().setName('link').setDescription('Link your Roblox account').setContexts(InteractionContextType.Guild).addStringOption(o => o.setName('username').setDescription('Your Roblox username').setRequired(true));
+  return [link, withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
 async function start(pool) {
@@ -197,12 +198,70 @@ async function start(pool) {
     finally { syncing = false; }
   }
 
+  let linking = false;
+  async function syncLinks() {
+    if (linking) return;
+    linking = true;
+    try {
+      await q('update players set linked=false, role_team=null where linked and lower(username) not in (select lower(roblox) from links)');
+      const links = await q('select * from links');
+      if (!links.length) return;
+      await q('insert into players(username) select roblox from links on conflict do nothing');
+      const teams = await q('select id,name,college from teams');
+      for (const l of links) {
+        try {
+          const guild = await client.guilds.fetch(l.guild_id || client.guilds.cache.first()?.id);
+          if (!loaded.has(guild.id)) { await guild.members.fetch(); loaded.add(guild.id); }
+          const names = [...(guild.members.cache.get(l.discord_id)?.roles.cache.values() || [])].map(roleKey);
+          const team = teams.find(t => [t.name, t.college].map(key).filter(Boolean).some(n => names.includes(n)));
+          await q('update players set linked=true, role_team=$2 where lower(username)=lower($1)', [l.roblox, team?.id ?? null]);
+        } catch (e) { console.error('Discord link', l.roblox, e.message); }
+      }
+      // Website profiles follow the Discord link
+      await q('update profiles f set player_id=null, approved=false where exists(select 1 from links l join players p on lower(p.username)=lower(l.roblox) where p.id=f.player_id and l.discord_id<>f.discord_id)');
+      await q('insert into profiles(discord_id,name,player_id,approved) select l.discord_id,l.name,p.id,true from links l join players p on lower(p.username)=lower(l.roblox) on conflict(discord_id) do update set player_id=excluded.player_id, approved=true');
+    } catch (e) { console.error('Discord links', e.message); }
+    finally { linking = false; }
+  }
+  const yesNo = (step, name) => [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`link:${step}:${name}`).setLabel('Yes').setStyle(ButtonStyle.Success), new ButtonBuilder().setCustomId('link:0').setLabel('No').setStyle(ButtonStyle.Danger))];
+  async function linkProblem(user, name) {
+    const [mine] = await q('select roblox from links where discord_id=$1', [user]);
+    if (mine) return `Your Discord is already linked to \`${mine.roblox}\`. Ask an admin to remove it first.`;
+    if ((await q('select 1 from links where lower(roblox)=lower($1)', [name])).length) return 'That Roblox account is already linked to someone else. Ask an admin if that’s wrong.';
+  }
+  async function startLink(i) {
+    let name = i.options.getString('username', true).trim();
+    if (!/^\w{3,20}$/.test(name)) return i.editReply('That isn’t a valid Roblox username.');
+    const problem = await linkProblem(i.user.id, name);
+    if (problem) return i.editReply(problem);
+    try {
+      const found = await (await fetch('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [name] }) })).json();
+      if (found.data && !found.data.length) return i.editReply(`Roblox has no user called \`${name}\`.`);
+      name = found.data?.[0]?.name || name;
+    } catch (e) { console.error('Roblox lookup', e.message); }
+    return i.editReply({ content: `**Step 1 of 2:** Is \`${name}\` your Roblox username?`, components: yesNo(1, name) });
+  }
+  async function linkStep(i) {
+    const [, step, name] = i.customId.split(':');
+    if (step === '0') return i.update({ content: 'Cancelled. Nothing was linked.', components: [] });
+    if (step === '1') return i.update({ content: `**Step 2 of 2:** Link \`${name}\` to your Discord? You can only link one account, and only an admin can change it.`, components: yesNo(2, name) });
+    await i.deferUpdate();
+    let message = await linkProblem(i.user.id, name);
+    if (!message) {
+      const [row] = await q('insert into links values($1,$2,$3,$4) on conflict do nothing returning roblox', [i.user.id, name, i.guildId, i.user.globalName || i.user.username]);
+      message = row ? `Linked to \`${name}\`. Your team follows your Discord role.` : 'That account was just linked. Try again.';
+      if (row) syncLinks();
+    }
+    return i.editReply({ content: message, components: [] });
+  }
+
   client.on(Events.InteractionCreate, async i => {
-    if (i.isButton()) return claim(i).catch(e => console.error('Discord claim', e.message));
+    if (i.isButton()) return (i.customId.startsWith('link:') ? linkStep(i) : claim(i)).catch(e => console.error('Discord button', e.message));
     if (!i.isChatInputCommand()) return;
     try {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
       if (i.commandName === 'stop-posts') { await q('delete from bot_channels where guild_id=$1', [i.guildId]); return await i.editReply('Automatic posts stopped.'); }
+      if (i.commandName === 'link') return await startLink(i);
       if (i.commandName === 'set-week') {
         const week = i.options.getInteger('week', true);
         await setChannel(i.guildId, 'week', String(week), null);
@@ -252,7 +311,7 @@ async function start(pool) {
   client.once(Events.ClientReady, async () => {
     try { await client.application.commands.set(commands()); console.log('Discord bot online'); }
     catch (e) { console.error('Discord commands', e.message); }
-    const loop = () => { tick(); syncRoles(); };
+    const loop = () => { tick(); syncRoles(); syncLinks(); };
     loop(); setInterval(loop, 30000);
   });
   await client.login(process.env.DISCORD_TOKEN);
