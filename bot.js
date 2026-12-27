@@ -29,7 +29,9 @@ function commands() {
   const base = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild).setContexts(InteractionContextType.Guild);
   const withChannel = c => c.addChannelOption(o => o.setName('channel').setDescription('Where to post').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement).setRequired(true));
   const link = new SlashCommandBuilder().setName('link').setDescription('Link your Roblox account').setContexts(InteractionContextType.Guild).addStringOption(o => o.setName('username').setDescription('Your Roblox username').setRequired(true));
-  return [link, withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('admin-link', 'Link a member’s Roblox account for them').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)).addStringOption(o => o.setName('username').setDescription('Their Roblox username').setRequired(true)), base('admin-unlink', 'Remove a member’s Roblox link').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
+  const open = (name, text) => new SlashCommandBuilder().setName(name).setDescription(text).setContexts(InteractionContextType.Guild);
+  const transfer = open('transfer', 'Ask to move to another team (2 per season)').addStringOption(o => o.setName('team').setDescription('Team you want to join').setAutocomplete(true).setRequired(true));
+  return [link, open('decommit', 'Leave your team (once per season)'), transfer, withChannel(base('transactions-channel', 'Where decommits and transfers are posted')), withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('admin-link', 'Link a member’s Roblox account for them').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)).addStringOption(o => o.setName('username').setDescription('Their Roblox username').setRequired(true)), base('admin-unlink', 'Remove a member’s Roblox link').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
 async function start(pool) {
@@ -37,6 +39,7 @@ async function start(pool) {
   const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
   const q = (sql, v) => pool.query(sql, v).then(r => r.rows);
   const embed = () => new EmbedBuilder().setColor(0x0197e5);
+  const siteUrl = (process.env.SITE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, ''), logoUrl = siteUrl ? `${siteUrl}/logo.png` : undefined;
   const icons = async guild => (await client.guilds.fetch(guild)).emojis.fetch();
   const namer = async guild => {
     const teams = new Map((await q('select id,name,college from teams')).map(t => [t.id, t])), emojis = await icons(guild);
@@ -45,18 +48,29 @@ async function start(pool) {
   const standings = async guild => {
     const { season, rows } = table(await q('select id,name,college from teams'), await q('select season,status,type,home_id,away_id,home_score,away_score from games'));
     const emojis = await icons(guild);
-    const lines = rows.map((r, i) => `**${i + 1}.** ${label(emojis, r.team)}  ${r.w}-${r.l} (${r.pct.toFixed(3)})`);
+    const top = rows[0];
+    const lines = rows.map((r, i) => `${['🥇', '🥈', '🥉'][i] || `\`${String(i + 1).padStart(2)}\``} ${label(emojis, r.team)}\n┗ **${r.w}-${r.l}** · ${r.pct.toFixed(3)} · GB ${(top.w - r.w + r.l - top.l) / 2 || '–'} · DIFF ${r.diff > 0 ? '+' : ''}${r.diff}${i === 7 && rows.length > 8 ? '\n▬▬▬ **Playoff line** ▬▬▬' : ''}`);
     while (lines.join('\n').length > 4000) lines.pop();
-    return embed().setTitle(`NCPBA standings · ${season}`).setDescription(lines.join('\n') || 'No teams yet.');
+    const card = embed().setAuthor({ name: `NCPBA · ${season}`, iconURL: logoUrl }).setTitle('🏀 League Standings').setDescription(lines.join('\n') || 'No teams yet.').setFooter({ text: 'Updates automatically' });
+    return logoUrl ? card.setThumbnail(logoUrl) : card;
   };
   const unscheduled = async guild => {
     const saved = await q("select channel_id from bot_channels where guild_id=$1 and kind='week'", [guild]);
-    const week = +(saved[0]?.channel_id || 1);
-    const games = await q("select home_id, away_id, starts_at, status from games where week=$1 and type<>'test' and status<>'canceled' and season=(select max(season) from games where type<>'test') order by id", [week]);
+    const week = +(saved[0]?.channel_id || 1), season = await currentSeason();
+    const games = await q("select home_id, away_id, starts_at, status from games where week=$1 and season=$2 and type<>'test' and status<>'canceled' order by id", [week, season]);
     const name = await namer(guild);
-    const lines = games.filter(g => !g.starts_at && g.status !== 'final').map(g => `• ${name(g.away_id)} at ${name(g.home_id)}`);
-    while (lines.join('\n').length > 4000) lines.pop();
-    return embed().setTitle(`Week ${week}: games to be scheduled`).setDescription(lines.join('\n') || (games.length ? 'Every game this week has a time or a result.' : 'No games are on the schedule for this week.'));
+    const { rows } = table(await q('select id,name,college from teams'), await q('select season,status,type,home_id,away_id,home_score,away_score from games'));
+    const record = id => { const r = rows.find(x => x.team.id === id); return `\`${r.w}-${r.l}\``; };
+    const waiting = games.filter(g => !g.starts_at && g.status !== 'final'), ready = games.length - waiting.length;
+    const filled = games.length ? Math.round(ready / games.length * 10) : 0;
+    const blocks = waiting.map(g => `> **${name(g.away_id)}**  ${record(g.away_id)}\n> **at ${name(g.home_id)}**  ${record(g.home_id)}`);
+    while (blocks.join('\n\n').length > 3700) blocks.pop();
+    const more = waiting.length - blocks.length;
+    const body = !games.length ? '*No games are on the schedule for this week.*'
+      : `${'▰'.repeat(filled)}${'▱'.repeat(10 - filled)}  **${ready}/${games.length}** games set\n\n${waiting.length ? `### ⏳ Waiting on a time\n${blocks.join('\n\n')}${more ? `\n\n*and ${more} more*` : ''}` : '### ✅ Every game is set for this week!'}`;
+    const card = embed().setColor(games.length && !waiting.length ? 0x2fc476 : 0x0197e5).setAuthor({ name: `NCPBA · ${season}`, iconURL: logoUrl })
+      .setTitle(`🗓️ Week ${week} Schedule`).setDescription(body).setFooter({ text: 'Updates automatically' });
+    return logoUrl ? card.setThumbnail(logoUrl) : card;
   };
   const listCards = async (kind, guild) => { // kind is 'jerseys' or 'courts'
     const items = await q(`select name, code from ${kind} order by name`), emojis = [...(await icons(guild)).values()];
@@ -97,19 +111,18 @@ async function start(pool) {
     last.set(c.guild_id + c.kind, kept.join(',') + body);
   }
   async function gameCard(guildId, gameId, claims = {}, moved = false) {
-    const [g] = await q('select season,type,starts_at,home_id,away_id from games where id=$1', [gameId]);
+    const [g] = await q('select season,week,type,starts_at,home_id,away_id from games where id=$1', [gameId]);
     const teams = await q('select id,name,college from teams where id in ($1,$2)', [g.away_id, g.home_id]);
     const guild = await client.guilds.fetch(guildId), emojis = await guild.emojis.fetch(), roles = await guild.roles.fetch();
     const sides = [g.away_id, g.home_id].map(id => {
       const t = teams.find(x => x.id === id), names = [t.name, t.college].map(key).filter(Boolean);
       const role = roles.find(r => names.includes(roleKey(r))), icon = emojis.find(x => names.includes(key(x.name)));
-      return { role: role?.id, text: `${icon ? `${icon} ` : ''}${role ? `<@&${role.id}>` : `**${t.name}**`}` };
+      return { id, role: role?.id, text: `${icon ? `${icon} ` : ''}${role ? `<@&${role.id}>` : `**${t.name}**`}` };
     });
     const at = Math.floor(g.starts_at.getTime() / 1000), who = id => id ? `<@${id}>` : 'None';
-    const site = (process.env.SITE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, ''), logo = site ? `${site}/logo.png` : undefined;
-    const card = embed().setAuthor({ name: `★ NCPBA ★ | ${g.season.replace(/season\s*/i, 'S')}`, iconURL: logo })
+    const card = embed().setAuthor({ name: `★ NCPBA ★ | ${g.season.replace(/season\s*/i, 'S')}`, iconURL: logoUrl })
       .setDescription(`## ⏰ <t:${at}:t>\n${sides[0].text} **vs**\n${sides[1].text} @\n<t:${at}:F> · <t:${at}:R>\n\n> 📷 **Streamer:** ${who(claims.streamer)}\n> 😮‍💨 **Referee:** ${who(claims.referee)}`);
-    if (logo) card.setThumbnail(logo);
+    if (logoUrl) card.setThumbnail(logoUrl);
     const title = [g.type === 'test' && 'TEST GAME', moved && 'Rescheduled'].filter(Boolean).join(' · ');
     if (title) card.setTitle(title);
     const button = (kind, text, emoji) => new ButtonBuilder().setCustomId(`claim:${kind}:${gameId}`).setLabel(text).setEmoji(emoji).setStyle(ButtonStyle.Primary);
@@ -164,7 +177,7 @@ async function start(pool) {
     if (busy) return;
     busy = true;
     try {
-      const configs = await q("select * from bot_channels where kind not in ('freeagent','week')");
+      const configs = await q("select * from bot_channels where kind not in ('freeagent','week','transactions')");
       const run = async c => c.kind === 'jerseys' || c.kind === 'courts' ? refreshList(c) : c.kind === 'standings' ? refresh(c, await standings(c.guild_id)) : c.kind === 'unscheduled' ? refresh(c, await unscheduled(c.guild_id)) : c.kind === 'schedule' ? announce(c) : results(c);
       for (const c of configs) await run(c).catch(e => console.error('Discord', c.guild_id, e.message));
     } catch (e) { console.error('Discord', e.message); }
@@ -277,13 +290,137 @@ async function start(pool) {
     return i.editReply({ content: message, components: [] });
   }
 
+  // Decommits and transfers
+  const currentSeason = async () => (await q("select max(season) m from games where type<>'test'"))[0].m || 'Season 1';
+  const used = async (guild, user, kind, season) => (await q("select count(*)::int n from moves where guild_id=$1 and discord_id=$2 and kind=$3 and season=$4 and status='done' and not test", [guild, user, kind, season]))[0].n;
+  const shortName = role => role.name.split('|').pop().trim();
+  const button = (id, text, style) => new ButtonBuilder().setCustomId(id).setLabel(text).setStyle(style);
+  async function moveCard(guild, m, headline, color) {
+    const emojis = await guild.emojis.fetch();
+    const show = name => { const icon = emojis.find(x => key(x.name) === key(name)); return `${icon ? `${icon} ` : ''}**${name}**`; };
+    const card = embed().setColor(color).setAuthor({ name: `NCPBA Transactions · ${m.season}`, iconURL: logoUrl })
+      .setTitle(`${m.test ? '🧪 TEST · ' : ''}${headline}`).setDescription(`### <@${m.discord_id}>`).setTimestamp();
+    if (m.kind === 'decommit') card.addFields({ name: 'Left', value: show(m.from_name), inline: true }, { name: 'Now', value: '🆓 **Free Agent**', inline: true });
+    else card.addFields({ name: `${m.from_ok ? '✅' : '⏳'} From`, value: show(m.from_name), inline: true }, { name: '\u200b', value: '➡️', inline: true }, { name: `${m.to_ok ? '✅' : '⏳'} To`, value: show(m.to_name), inline: true });
+    return logoUrl ? card.setThumbnail(logoUrl) : card;
+  }
+  async function postMove(guild, card) {
+    const [c] = await q("select channel_id from bot_channels where guild_id=$1 and kind='transactions'", [guild.id]);
+    if (!c) return;
+    try { await (await client.channels.fetch(c.channel_id)).send({ embeds: [card], allowedMentions: { parse: [] } }); }
+    catch (e) { console.error('Discord transactions', e.message); }
+  }
+  // The team's coaches answer; with no coach, anyone on the team can
+  async function representatives(guild, role, requester) {
+    await loadMembers(guild);
+    const squad = [...guild.members.cache.values()].filter(m => !m.user.bot && m.id !== requester && m.roles.cache.has(role.id));
+    const teams = await q('select t.name, t.college, l.discord_id from teams t join links l on lower(l.roblox)=lower(t.coach)');
+    const listed = teams.filter(t => [t.name, t.college].map(key).includes(roleKey(role))).map(t => t.discord_id);
+    const coaches = squad.filter(m => listed.includes(m.id) || m.roles.cache.some(r => ['coach', 'headcoach'].includes(roleKey(r))));
+    return (coaches.length ? coaches : squad).slice(0, 25);
+  }
+  async function startDecommit(i) {
+    const guild = await client.guilds.fetch(i.guildId), season = await currentSeason();
+    const mine = (await teamRolesFor(guild, null)).filter(r => i.member.roles.cache.has(r.id));
+    if (!mine.length) return i.editReply('You aren’t on a team.');
+    if (await used(guild.id, i.user.id, 'decommit', season)) return i.editReply(`You’ve already used your decommit for ${season}.`);
+    return i.editReply({ content: `Leave **${mine.map(shortName).join(', ')}** and become a free agent? You can only do this once in ${season}.`, components: [new ActionRowBuilder().addComponents(button('move:dc', 'Yes, decommit', ButtonStyle.Danger), button('move:no', 'Cancel', ButtonStyle.Secondary))] });
+  }
+  async function decommit(i) {
+    const guild = await client.guilds.fetch(i.guildId), season = await currentSeason();
+    const member = await guild.members.fetch({ user: i.user.id, force: true });
+    const mine = (await teamRolesFor(guild, null)).filter(r => member.roles.cache.has(r.id));
+    const done = text => i.editReply({ content: text, components: [] });
+    if (!mine.length) return done('You aren’t on a team.');
+    if (mine.some(r => !r.editable)) return done('I can’t remove that role. Ask an admin to move my role above the team roles.');
+    const [m] = await q("insert into moves(guild_id,discord_id,kind,season,from_role,from_name,status) values($1,$2,'decommit',$3,$4,$5,'done') on conflict do nothing returning *", [guild.id, i.user.id, season, mine[0].id, shortName(mine[0])]);
+    if (!m) return done('You’ve already used your decommit this season.');
+    try { await member.roles.remove(mine); }
+    catch (e) { await q('delete from moves where id=$1', [m.id]); throw e; }
+    await q("update moves set status='cancelled' where guild_id=$1 and discord_id=$2 and status='pending'", [guild.id, i.user.id]);
+    await postMove(guild, await moveCard(guild, m, '🚪 Decommitment', 0xff5f66));
+    syncLinks(); syncRoles();
+    return done('You’ve decommitted.');
+  }
+  async function startTransfer(i) {
+    const wanted = i.options.getString('team', true).trim(), test = wanted.toLowerCase() === 'test';
+    const guild = await client.guilds.fetch(i.guildId), season = await currentSeason();
+    let from, to;
+    if (test) {
+      if (!i.memberPermissions.has(P.ManageGuild)) return i.editReply('Only admins can run a test.');
+    } else {
+      const roles = await teamRolesFor(guild, null);
+      from = roles.find(r => i.member.roles.cache.has(r.id));
+      if (!from) return i.editReply('You need to be on a team to transfer.');
+      const target = (await q('select name,college from teams')).find(t => [t.name, t.college].some(n => key(n) === key(wanted)));
+      to = target && roles.find(r => [target.name, target.college].map(key).includes(roleKey(r)));
+      if (!to || to.id === from.id) return i.editReply('Pick a different team from the list. It needs a matching Discord role.');
+      if (!from.editable || !to.editable) return i.editReply('I can’t change those roles. Ask an admin to move my role above the team roles.');
+      if (await used(guild.id, i.user.id, 'transfer', season) >= 2) return i.editReply(`You’ve used both transfers for ${season}.`);
+      if ((await q("select 1 from moves where guild_id=$1 and discord_id=$2 and status='pending' and not test and created_at > now() - interval '48 hours'", [guild.id, i.user.id])).length) return i.editReply('You already have a transfer waiting for an answer.');
+    }
+    const [m] = await q("insert into moves(guild_id,discord_id,kind,season,from_role,to_role,from_name,to_name,test) values($1,$2,'transfer',$3,$4,$5,$6,$7,$8) returning *", [guild.id, i.user.id, season, from?.id || null, to?.id || null, from ? shortName(from) : 'Test Team A', to ? shortName(to) : 'Test Team B', test]);
+    for (const side of ['from', 'to']) {
+      const people = test ? [i.member] : await representatives(guild, side === 'from' ? from : to, i.user.id);
+      const card = await moveCard(guild, m, `🔁 Approval needed: ${side === 'from' ? 'your player wants to leave' : 'a player wants to join'}`, 0xf5a623);
+      const row = new ActionRowBuilder().addComponents(button(`move:ok:${m.id}:${side}`, 'Accept', ButtonStyle.Success), button(`move:deny:${m.id}:${side}`, 'Decline', ButtonStyle.Danger));
+      const sent = await Promise.all(people.map(p => p.send({ embeds: [card], components: [row] }).then(() => true, () => false)));
+      if (!sent.includes(true)) {
+        await q("update moves set status='cancelled' where id=$1", [m.id]);
+        return i.editReply(`I couldn’t DM anyone for ${side === 'from' ? m.from_name : m.to_name}. They need to allow DMs from this server.`);
+      }
+    }
+    await postMove(guild, await moveCard(guild, m, '🔁 Transfer Request', 0xf5a623));
+    return i.editReply('Request sent to both teams. It expires in 48 hours.');
+  }
+  async function moveStep(i) {
+    const [, action, id, side] = i.customId.split(':');
+    if (action === 'no') return i.update({ content: 'Cancelled.', components: [] });
+    await i.deferUpdate();
+    if (action === 'dc') return decommit(i);
+    if (side !== 'from' && side !== 'to') return;
+    const open = `id=$1 and status='pending' and not ${side}_ok and created_at > now() - interval '48 hours'`;
+    let [m] = await q(`update moves set ${action === 'ok' ? `${side}_ok=true` : "status='declined'"} where ${open} returning *`, [id]);
+    if (!m) return i.editReply({ content: 'This request has already been answered or has expired.', components: [] });
+    await i.editReply({ content: action === 'ok' ? '✅ You accepted.' : '❌ You declined.', components: [] });
+    const guild = await client.guilds.fetch(m.guild_id);
+    const tell = async text => (await client.users.fetch(m.discord_id)).send(text).catch(() => {});
+    if (action !== 'ok') { await postMove(guild, await moveCard(guild, m, '❌ Transfer Declined', 0xff5f66)); return tell(`Your transfer to ${m.to_name} was declined.`); }
+    if (!m.from_ok || !m.to_ok) return;
+    [m] = await q("update moves set status='done' where id=$1 and status='pending' returning *", [id]);
+    if (!m) return;
+    if (!m.test) {
+      try {
+        const member = await guild.members.fetch({ user: m.discord_id, force: true });
+        if (!member.roles.cache.has(m.from_role)) throw Error('Player already left that team');
+        if (await used(guild.id, m.discord_id, 'transfer', m.season) > 2) throw Error('No transfers left');
+        await member.roles.add(m.to_role);
+        await member.roles.remove(m.from_role);
+      } catch (e) {
+        await q("update moves set status='cancelled' where id=$1", [id]);
+        console.error('Discord transfer', e.message);
+        return tell(`Your transfer couldn’t be completed: ${e.message}. It doesn’t count against you.`);
+      }
+      syncLinks(); syncRoles();
+    }
+    await postMove(guild, await moveCard(guild, m, '✅ Transfer Complete', 0x2fc476));
+    return tell(m.test ? 'Test transfer finished. No roles changed.' : `You’re now on ${m.to_name}.`);
+  }
+
   client.on(Events.InteractionCreate, async i => {
-    if (i.isButton()) return (i.customId.startsWith('link:') ? linkStep(i) : claim(i)).catch(e => console.error('Discord button', e.message));
+    if (i.isAutocomplete()) {
+      const typed = key(i.options.getFocused());
+      const names = (await q('select name from teams order by name')).map(t => t.name).concat(i.memberPermissions?.has(P.ManageGuild) ? ['test'] : []);
+      return i.respond(names.filter(n => key(n).includes(typed)).slice(0, 25).map(n => ({ name: n, value: n }))).catch(() => {});
+    }
+    if (i.isButton()) return (i.customId.startsWith('link:') ? linkStep(i) : i.customId.startsWith('move:') ? moveStep(i) : claim(i)).catch(e => console.error('Discord button', e.message));
     if (!i.isChatInputCommand()) return;
     try {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
       if (i.commandName === 'stop-posts') { await q('delete from bot_channels where guild_id=$1', [i.guildId]); return await i.editReply('Automatic posts stopped.'); }
       if (i.commandName === 'link') return await startLink(i);
+      if (i.commandName === 'decommit') return await startDecommit(i);
+      if (i.commandName === 'transfer') return await startTransfer(i);
       if (i.commandName === 'admin-link') {
         const user = i.options.getUser('user', true), name = i.options.getString('username', true).trim();
         if (user.bot || !/^\w{3,20}$/.test(name)) return await i.editReply('Pick a member and a valid Roblox username.');
@@ -320,6 +457,10 @@ async function start(pool) {
         await setChannel(i.guildId, list, channel.id, null);
         await refreshList({ guild_id: i.guildId, kind: list, channel_id: channel.id });
         return await i.editReply(`Posted in ${channel}. Edit the codes in Admin Mode and I’ll update it.`);
+      }
+      if (i.commandName === 'transactions-channel') {
+        await setChannel(i.guildId, 'transactions', channel.id, null);
+        return await i.editReply(`Decommits and transfers will be posted in ${channel}.`);
       }
       if (i.commandName === 'standings') {
         const msg = await channel.send({ embeds: [await standings(i.guildId)] });

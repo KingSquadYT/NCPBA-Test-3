@@ -30,6 +30,8 @@ alter table players add column if not exists role_team int references teams on d
 create table if not exists links(discord_id text primary key, roblox text not null, guild_id text, name text);
 create unique index if not exists links_roblox on links(lower(roblox));
 insert into links(discord_id,roblox,name) select f.discord_id,p.username,f.name from profiles f join players p on p.id=f.player_id where f.approved on conflict do nothing;
+create table if not exists moves(id serial primary key, guild_id text, discord_id text, kind text, season text, from_role text, to_role text, from_name text, to_name text, test boolean not null default false, status text not null default 'pending', from_ok boolean not null default false, to_ok boolean not null default false, created_at timestamptz not null default now());
+create unique index if not exists moves_decommit on moves(guild_id,discord_id,season) where kind='decommit' and status='done';
 alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 alter table games alter column starts_at drop not null;
@@ -209,7 +211,7 @@ app.post('/api/admin/import', async (req, res) => {
 });
 app.post('/api/admin/reset', async (req, res) => {
   checkCode(req);
-  await tx(async db => { await db.query('truncate profiles,bot_results,bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
+  await tx(async db => { await db.query('truncate moves,profiles,bot_results,bot_sent,stats,games,players,teams,conferences,news,log restart identity'); await logIt(db, 'LEAGUE RESET', {}); });
   res.json({ ok: true });
 });
 const SETTINGS = { snow: ['on', 'off'] }; // add new site settings here
