@@ -106,8 +106,8 @@ function admin(arg, id) {
   }
   if (arg === 'log') return tabs + table(['When','Action','Detail'], D.log.map(l => [when(l.at), e(l.action), `<details><summary>View</summary><pre>${e(JSON.stringify(l.detail, null, 1))}</pre></details>`]));
   const p = imp.preview;
-  return `${tabs}<h2>Import game stats</h2><p>Create the game first under “games”. Home in the file is that game’s home team.</p><label>Game <select id="game">${options('games', imp.game_id)}</select></label><label>JSON file (or drop it on the box) <input id="file" type="file" accept=".json"></label><textarea id="json" placeholder="Paste JSON">${e(imp.json)}</textarea><button data-act="preview">Preview import</button>
-  ${p ? `<h2>Calculated score: ${e(by('teams', p.game.home_id).name)} ${p.home}, ${e(by('teams', p.game.away_id).name)} ${p.away}</h2>${p.game.home_score != null ? `<p>Recorded score now: ${p.game.home_score} to ${p.game.away_score}</p>` : ''}<p>${p.warnings.map(e).join('<br>')}</p>${table(['Side','Username','Match','PTS','REB','AST','STL','BLK','FG%','3P%','FT%','+/-'], p.rows.map((r, i) => [r.side, e(r.username), `<select data-i="${i}"><option value="">Choose…</option>${D.players.map(x => `<option value="${x.id}" ${r.choice == x.id ? 'selected' : ''}>${e(x.username)}</option>`).join('')}${r.exists ? '' : `<option value="new" ${r.choice === 'new' ? 'selected' : ''}>Create new player</option>`}<option value="skip" ${r.choice === 'skip' ? 'selected' : ''}>Skip</option></select> ${e(r.note)}`, r.pts, r.oreb + r.dreb, r.ast, r.stl, r.blk, pct(r.twm + r.tpm, r.twa + r.tpa), pct(r.tpm, r.tpa), pct(r.ftm, r.fta), r.pm]))}${p.hasStats ? '<label><input type="checkbox" id="replace"> Replace existing results</label>' : ''}<button data-act="commit">Confirm import</button>` : ''}`;
+  return `${tabs}<h2>Import game stats</h2><p>Create the game first under “games”. If the scheduled away team hosted, change the export’s Home team below.</p><label>Game <select id="game">${options('games', imp.game_id)}</select></label><label>Team listed as “Home” in the export <select id="exhome">${by('games', imp.game_id).id ? [by('games', imp.game_id).home_id, by('games', imp.game_id).away_id].map((t, n) => `<option value="${t}" ${imp.export_home == t ? 'selected' : ''}>${e(by('teams', t).name)} (scheduled ${n ? 'away' : 'home'})</option>`).join('') : '<option value="">Choose a game first</option>'}</select></label><label>JSON file (or drop it on the box) <input id="file" type="file" accept=".json"></label><textarea id="json" placeholder="Paste JSON">${e(imp.json)}</textarea><button data-act="preview">Preview import</button>
+  ${p ? `<h2>Calculated score: ${e(by('teams', p.game.home_id).name)} ${p.home}, ${e(by('teams', p.game.away_id).name)} ${p.away}</h2>${p.game.home_score != null ? `<p>Recorded score now: ${p.game.home_score} to ${p.game.away_score}</p>` : ''}<p>${p.warnings.map(e).join('<br>')}</p>${table(['Team','Username','Match','PTS','REB','AST','STL','BLK','FG%','3P%','FT%','+/-'], p.rows.map((r, i) => [e(by('teams', r.team_id).name), e(r.username), `<select data-i="${i}"><option value="">Choose…</option>${D.players.map(x => `<option value="${x.id}" ${r.choice == x.id ? 'selected' : ''}>${e(x.username)}</option>`).join('')}${r.exists ? '' : `<option value="new" ${r.choice === 'new' ? 'selected' : ''}>Create new player</option>`}<option value="skip" ${r.choice === 'skip' ? 'selected' : ''}>Skip</option></select> ${e(r.note)}`, r.pts, r.oreb + r.dreb, r.ast, r.stl, r.blk, pct(r.twm + r.tpm, r.twa + r.tpa), pct(r.tpm, r.tpa), pct(r.ftm, r.fta), r.pm]))}${p.hasStats ? '<label><input type="checkbox" id="replace"> Replace existing results</label>' : ''}<button data-act="commit">Confirm import</button>` : ''}`;
 }
 function render() {
   const [page = 'home', a, b] = location.hash.slice(1).split('/');
@@ -129,7 +129,7 @@ document.addEventListener('click', async ev => {
   if (act === 'logout') { await api('logout', 'POST'); await load(); }
   if (act === 'del' && confirm('Delete this record? This cannot be undone.')) { await api(`admin/${t}/${id}`, 'DELETE'); await load(); toast('Deleted'); }
   if (act === 'preview' || act === 'commit') {
-    if (act === 'preview') imp = { game_id: $('#game').value, json: $('#json').value, map: {} };
+    if (act === 'preview') imp = { game_id: $('#game').value, json: $('#json').value, export_home: $('#exhome').value, map: {} };
     else if (!imp.preview) return toast('Preview the import again first'); else if (!confirm('Save these statistics?')) return;
     const r = await api('admin/import', 'POST', { ...imp, commit: act === 'commit', replace: $('#replace')?.checked });
     if (r.saved) { imp = {}; await load(); toast('Imported'); } else { imp.preview = r; render(); }
@@ -140,13 +140,13 @@ document.addEventListener('change', async ev => {
   if (x.id === 'season') { season = x.value; render(); }
   if (x.dataset.i) { const r = imp.preview.rows[x.dataset.i]; r.choice = imp.map[r.username] = x.value; }
   if (x.id === 'file' && x.files[0]) $('#json').value = await x.files[0].text();
-  if (['json','game','file'].includes(x.id)) { imp = { game_id: $('#game').value, json: $('#json').value }; if (x.id !== 'json') render(); }
+  if (['json','game','file','exhome'].includes(x.id)) { imp = { game_id: $('#game').value, json: $('#json').value, export_home: x.id === 'game' ? '' : $('#exhome').value }; if (x.id !== 'json') render(); }
 });
 document.addEventListener('input', ev => {
   if (ev.target.id === 'q') location.hash = ev.target.value ? 'search/' + encodeURIComponent(ev.target.value) : 'home';
   if (ev.target.id === 'filter') document.querySelectorAll('tr:has(td)').forEach(r => r.hidden = !r.textContent.toLowerCase().includes(ev.target.value.toLowerCase()));
 });
 document.addEventListener('dragover', ev => ev.preventDefault());
-document.addEventListener('drop', async ev => { ev.preventDefault(); const f = ev.dataTransfer.files[0]; if (f && $('#json')) { $('#json').value = await f.text(); imp = { game_id: $('#game').value, json: $('#json').value }; render(); } });
+document.addEventListener('drop', async ev => { ev.preventDefault(); const f = ev.dataTransfer.files[0]; if (f && $('#json')) { $('#json').value = await f.text(); imp = { game_id: $('#game').value, json: $('#json').value, export_home: $('#exhome').value }; render(); } });
 addEventListener('hashchange', render);
 load().catch(() => $('#main').textContent = 'Could not load the league. Refresh to try again.');

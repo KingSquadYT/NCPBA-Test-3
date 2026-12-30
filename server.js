@@ -172,7 +172,7 @@ async function save(req, res) {
   res.json({ ok: true });
 }
 app.post('/api/admin/import', async (req, res) => {
-  const { game_id, json, map = {}, commit, replace } = req.body || {};
+  const { game_id, json, map = {}, commit, replace, export_home } = req.body || {};
   let parsed;
   try { parsed = parseExport(json); } catch (e) { fail(e.message); }
   const result = await tx(async db => {
@@ -183,9 +183,13 @@ app.post('/api/admin/import', async (req, res) => {
     if (dup && game.type !== 'test') fail(`Duplicate: this export is already on game #${dup.id}. Review it on the Schedule page.`, 409);
     const existing = (await db.query('select * from stats where game_id=$1', [game.id])).rows;
     const players = (await db.query('select * from players')).rows;
+    // The team that hosted in Roblox is “Home” in the export, which may be the scheduled away team
+    const exportHome = Number(export_home) || game.home_id;
+    if (exportHome !== game.home_id && exportHome !== game.away_id) fail('Pick one of this game’s teams as the export’s Home team');
+    const exportAway = exportHome === game.home_id ? game.away_id : game.home_id;
     const used = new Set();
     const rows = parsed.rows.map(r => {
-      const team_id = r.side === 'Home' ? game.home_id : game.away_id;
+      const team_id = r.side === 'Home' ? exportHome : exportAway;
       const found = players.find(p => p.username.toLowerCase() === r.username.toLowerCase());
       // Exact username match, on any team
       const choice = String(map[r.username] ?? found?.id ?? 'new');
@@ -195,8 +199,8 @@ app.post('/api/admin/import', async (req, res) => {
       if (picked) used.add(picked.id);
       return { ...r, team_id, choice: ok ? choice : '', exists: !!found, note: '' };
     });
-    const score = side => rows.filter(r => r.side === side).reduce((n, r) => n + r.pts, 0);
-    const preview = { rows, warnings: parsed.warnings, home: score('Home'), away: score('Away'), hasStats: existing.length > 0 || game.status === 'final', game };
+    const score = team => rows.filter(r => r.team_id === team).reduce((n, r) => n + r.pts, 0);
+    const preview = { rows, warnings: parsed.warnings, home: score(game.home_id), away: score(game.away_id), hasStats: existing.length > 0 || game.status === 'final', game };
     delete game.raw_json;
     if (!commit) return preview;
     if (rows.some(r => !r.choice)) fail('Resolve every unmatched player first');
@@ -208,7 +212,7 @@ app.post('/api/admin/import', async (req, res) => {
       await insert(db, 'stats', { game_id: game.id, player_id, team_id: r.team_id, ...Object.fromEntries(counting.map(c => [c, r[c]])) });
     }
     await db.query("update games set status='final',forfeit=false,home_score=$2,away_score=$3,import_hash=$4,raw_json=$5 where id=$1", [game.id, preview.home, preview.away, game.type === 'test' ? null : parsed.hash, JSON.stringify(parsed.data)]);
-    await logIt(db, 'IMPORT game', { game_id: game.id, home: preview.home, away: preview.away, replaced: existing, json: parsed.data });
+    await logIt(db, 'IMPORT game', { game_id: game.id, export_home: exportHome, home: preview.home, away: preview.away, replaced: existing, json: parsed.data });
     return { ...preview, saved: true };
   });
   res.json(result);
