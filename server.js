@@ -238,5 +238,7 @@ app.use((err, req, res, next) => {
 });
 pool.query(SCHEMA).then(() => app.listen(PORT, () => {
   console.log('NCPBA on ' + PORT);
-  if (process.env.DISCORD_TOKEN) require('./bot').start(pool).catch(e => console.error('Discord bot failed to start:', e.message));
+  if (!process.env.DISCORD_TOKEN) return console.log('Discord: DISCORD_TOKEN is not set on this service, so the bot is off');
+  console.log('Discord: token found, starting the bot');
+  require('./bot').start(pool).catch(e => console.error('Discord bot failed to start:', e.message));
 }));

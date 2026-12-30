@@ -492,6 +492,10 @@ async function start(pool) {
     const loop = () => { tick(); syncRoles(); syncLinks(); syncMarks(); };
     loop(); setInterval(loop, 30000);
   });
-  await client.login(process.env.DISCORD_TOKEN);
+  const token = process.env.DISCORD_TOKEN.trim();
+  const status = await fetch('https://discord.com/api/v10/users/@me', { headers: { authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) }).then(r => r.status, e => e.message);
+  console.log('Discord: token check returned', status);
+  setTimeout(() => { if (!client.isReady()) console.error('Discord: still not connected after 60 seconds'); }, 60000).unref();
+  await client.login(token);
 }
 module.exports = { start, table, label, commands };
