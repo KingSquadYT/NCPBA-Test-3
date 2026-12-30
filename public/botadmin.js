@@ -1,14 +1,27 @@
-let botState;
+let botState, botBusy, botMisses = 0;
+const botDot = () => !botState ? '⚪' : botState.online ? '🟢' : '🔴';
 function paintBot() {
-  const el = $('#botbar');
-  if (!el || !botState) return;
-  const set = kind => botState.channels.includes(kind) ? 'set' : 'not set';
-  el.innerHTML = `${botState.online ? '🟢 <b>Bot is online</b>' : '🔴 <b>Bot is down</b>'}<br>${e(botState.text)}<br><small>Results channel: ${set('results')} · Game times channel: ${set('schedule')}</small>`;
+  const light = $('#botlight'), el = $('#botbar'), line = `Bot Status: ${botDot()}`;
+  if (light && light.textContent !== line) light.textContent = line;
+  if (!el || !botState?.text) return;
+  const set = kind => !botState.channels ? 'unknown' : botState.channels.includes(kind) ? 'set' : 'not set';
+  const html = `${botState.online ? '🟢 <b>Bot is online</b>' : '🔴 <b>Bot is down</b>'}<br>${e(botState.text)}<br><small>Results channel: ${set('results')} · Game times channel: ${set('schedule')}</small>`;
+  if (el.shown !== html) el.innerHTML = el.shown = html;
   el.style.borderColor = botState.online ? '#2fc476' : '#ff5f66';
 }
+// One check at a time, only while a status light is on screen
 async function loadBot() {
-  if (!D.admin) return;
-  botState = await api('admin/bot');
+  if (botBusy || document.hidden || !$('#botlight, #botbar')) return;
+  botBusy = true;
+  try {
+    const r = await fetch($('#botbar') ? '/api/admin/bot' : '/api/bot', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw Error(r.status);
+    botState = await r.json();
+    botMisses = 0;
+  } catch {
+    if (++botMisses >= 3) botState = { online: false, text: 'Could not check the bot. Refresh the page.' };
+  }
+  botBusy = false;
   paintBot();
 }
 const botBar = '<div id="botbar" class="panel" role="status">Checking the bot…</div>';
@@ -26,7 +39,10 @@ document.addEventListener('click', async ev => {
 });
 const drawBeforeBot = render;
 removeEventListener('hashchange', drawBeforeBot);
-render = () => { drawBeforeBot(); if ($('#botbar')) { paintBot(); loadBot(); } };
+render = () => { drawBeforeBot(); paintBot(); loadBot(); };
 addEventListener('hashchange', render);
-setInterval(() => { if ($('#botbar')) loadBot(); }, 30000);
+const homeBeforeBot = pages.home;
+pages.home = () => homeBeforeBot().replace('</section>', () => `<p id="botlight" role="status">Bot Status: ${botDot()}</p></section>`);
+setInterval(loadBot, 1000);
+document.addEventListener('visibilitychange', loadBot);
 if (D) render();

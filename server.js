@@ -222,9 +222,16 @@ const SETTINGS = { snow: ['on', 'off'] }; // add new site settings here
 // The bot can run inside this app or on another host, which reports in through the database
 async function botStatus() {
   const bot = require('./bot').status();
+  if (bot.online) return bot;
   const seen = (await pool.query("select value from settings where key='bot_seen'")).rows[0];
-  return !bot.online && seen && Date.now() - Number(seen.value) < 90000 ? { online: true, text: 'Connected to Discord from another host' } : bot;
+  return seen && Date.now() - Number(seen.value) < 15000 ? { online: true, text: 'Connected to Discord from another host' } : bot;
 }
+// Public light: online or not, never the error. Shared for a second so many visitors cost one check
+let light = { at: 0 };
+app.get('/api/bot', async (req, res) => {
+  if (Date.now() - light.at >= 1000) light = { at: Date.now(), online: botStatus().then(s => s.online) };
+  res.set('Cache-Control', 'no-store').json({ online: await light.online });
+});
 app.get('/api/admin/bot', async (req, res) => res.json({ ...await botStatus(), channels: (await pool.query('select distinct kind from bot_channels')).rows.map(r => r.kind) }));
 app.post('/api/admin/resend', async (req, res) => {
   const { game_id, kind } = req.body || {};
