@@ -32,6 +32,7 @@ create unique index if not exists links_roblox on links(lower(roblox));
 insert into links(discord_id,roblox,name) select f.discord_id,p.username,f.name from profiles f join players p on p.id=f.player_id where f.approved on conflict do nothing;
 create table if not exists moves(id serial primary key, guild_id text, discord_id text, kind text, season text, from_role text, to_role text, from_name text, to_name text, test boolean not null default false, status text not null default 'pending', from_ok boolean not null default false, to_ok boolean not null default false, created_at timestamptz not null default now());
 create unique index if not exists moves_decommit on moves(guild_id,discord_id,season) where kind='decommit' and status='done';
+alter table bot_sent add column if not exists resend boolean not null default false;
 alter table games drop constraint if exists games_type_check;
 alter table games add constraint games_type_check check(type in ('conference','nonconference','playoff','championship','test'));
 alter table games alter column starts_at drop not null;
@@ -215,6 +216,25 @@ app.post('/api/admin/reset', async (req, res) => {
   res.json({ ok: true });
 });
 const SETTINGS = { snow: ['on', 'off'] }; // add new site settings here
+app.get('/api/admin/bot', async (req, res) => res.json({ ...require('./bot').status(), channels: (await pool.query('select distinct kind from bot_channels')).rows.map(r => r.kind) }));
+app.post('/api/admin/resend', async (req, res) => {
+  const { game_id, kind } = req.body || {};
+  if (kind !== 'result' && kind !== 'time') fail('Unknown message type');
+  const game = (await pool.query('select status, starts_at from games where id=$1', [game_id])).rows[0];
+  if (!game) fail('Choose a game');
+  const [channel, command] = kind === 'result' ? ['results', '/results-channel'] : ['schedule', '/schedule-channel'];
+  if (!(await pool.query('select 1 from bot_channels where kind=$1', [channel])).rowCount) fail(`Set a channel with ${command} first`);
+  if (kind === 'result') {
+    if (game.status !== 'final') fail('That game is not final');
+    await pool.query('delete from bot_results where game_id=$1', [game_id]);
+  } else {
+    if (game.status !== 'scheduled' || !game.starts_at) fail('That game has no confirmed time');
+    // Also covers a game that was never posted, even if its start time has passed
+    await pool.query("insert into bot_sent(guild_id,game_id,resend) select guild_id,$1::int,true from bot_channels where kind='schedule' on conflict(guild_id,game_id) do update set resend=true", [game_id]);
+  }
+  await logIt(pool, 'RESEND', { game_id, kind });
+  res.json({ ok: true, online: require('./bot').status().online });
+});
 app.post('/api/admin/settings', async (req, res) => {
   const { key, value } = req.body || {};
   if (!Object.hasOwn(SETTINGS, key) || !SETTINGS[key].includes(value)) fail('Unknown setting');

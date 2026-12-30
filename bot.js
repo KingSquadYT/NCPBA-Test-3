@@ -34,6 +34,9 @@ function commands() {
   return [link, open('decommit', 'Leave your team (once per season)'), transfer, withChannel(base('transactions-channel', 'Where decommits and transfers are posted')), withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('admin-link', 'Link a member’s Roblox account for them').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)).addStringOption(o => o.setName('username').setDescription('Their Roblox username').setRequired(true)), base('admin-unlink', 'Remove a member’s Roblox link').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
+const state = { up: false, error: '' };
+const status = () => ({ online: state.up, text: state.up ? 'Connected to Discord' : !process.env.DISCORD_TOKEN ? 'Turned off: DISCORD_TOKEN is not set' : state.error || 'Not connected yet' });
+
 async function start(pool) {
   const { Client, Events, GatewayIntentBits, PermissionFlagsBits: P, MessageFlags, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
   const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
@@ -130,14 +133,15 @@ async function start(pool) {
     return { content: ids.map(id => `<@&${id}>`).join(' '), embeds: [card], components: [new ActionRowBuilder().addComponents(button('streamer', 'Streamer', '🎥'), button('referee', 'Referee', '😮‍💨'))], allowedMentions: { roles: ids } };
   }
   async function announce(c) {
-    const games = await q(`select g.id, s.starts_at sent, s.message_id message from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at>now() and s.starts_at is distinct from g.starts_at order by g.starts_at`, [c.guild_id]);
+    const games = await q(`select g.id, s.starts_at sent, s.message_id message, s.streamer, s.referee, s.resend, s.starts_at is distinct from g.starts_at changed from games g left join bot_sent s on s.game_id=g.id and s.guild_id=$1 where g.status='scheduled' and g.starts_at is not null and ((g.starts_at>now() and s.starts_at is distinct from g.starts_at) or s.resend) order by g.starts_at`, [c.guild_id]);
     if (!games.length) return;
     const channel = await client.channels.fetch(c.channel_id);
     for (const g of games) {
       if (g.message) await channel.messages.delete(g.message).catch(() => {});
-      const msg = await channel.send(await gameCard(c.guild_id, g.id, {}, !!g.sent));
+      const keep = g.resend && !g.changed ? { streamer: g.streamer, referee: g.referee } : {};
+      const msg = await channel.send(await gameCard(c.guild_id, g.id, keep, !!g.sent && g.changed));
       // A new time clears earlier claims
-      await q('insert into bot_sent(guild_id,game_id,starts_at,message_id) select $1,id,starts_at,$3 from games where id=$2 on conflict(guild_id,game_id) do update set starts_at=excluded.starts_at, message_id=excluded.message_id, streamer=null, referee=null', [c.guild_id, g.id, msg.id]);
+      await q('insert into bot_sent(guild_id,game_id,starts_at,message_id) select $1,id,starts_at,$3 from games where id=$2 on conflict(guild_id,game_id) do update set starts_at=excluded.starts_at, message_id=excluded.message_id, streamer=$4, referee=$5, resend=false', [c.guild_id, g.id, msg.id, keep.streamer || null, keep.referee || null]);
     }
   }
   async function claim(i) {
@@ -486,16 +490,20 @@ async function start(pool) {
     }
   });
   client.on('error', e => console.error('Discord', e.message));
+  for (const event of ['shardDisconnect', 'shardReconnecting']) client.on(event, () => { state.up = false; state.error = 'Lost the connection to Discord'; });
+  for (const event of ['shardReady', 'shardResume']) client.on(event, () => { state.up = true; });
   client.once(Events.ClientReady, async () => {
+    state.up = true;
     try { await client.application.commands.set(commands()); console.log('Discord bot online'); }
     catch (e) { console.error('Discord commands', e.message); }
     const loop = () => { tick(); syncRoles(); syncLinks(); syncMarks(); };
     loop(); setInterval(loop, 30000);
   });
   const token = process.env.DISCORD_TOKEN.trim();
-  const status = await fetch('https://discord.com/api/v10/users/@me', { headers: { authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) }).then(r => r.status, e => e.message);
-  console.log('Discord: token check returned', status);
+  const check = await fetch('https://discord.com/api/v10/users/@me', { headers: { authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) }).then(r => r.status, e => e.message);
+  console.log('Discord: token check returned', check);
+  if (check !== 200) state.error = check === 429 ? 'Discord is rate limiting this server (429)' : check === 401 ? 'Discord rejected the token (401)' : `Token check failed: ${check}`;
   setTimeout(() => { if (!client.isReady()) console.error('Discord: still not connected after 60 seconds'); }, 60000).unref();
-  await client.login(token);
+  await client.login(token).catch(e => { state.error ||= e.message; throw e; });
 }
-module.exports = { start, table, label, commands };
+module.exports = { status, start, table, label, commands };
