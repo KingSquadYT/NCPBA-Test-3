@@ -3,6 +3,9 @@ const { F, pts, parseExport } = require('./stats');
 const { DATABASE_URL, ADMIN_CODE, SESSION_SECRET, PGSSL, PORT = 3000 } = process.env;
 if (!DATABASE_URL || !ADMIN_CODE || !SESSION_SECRET) throw Error('Set DATABASE_URL, ADMIN_CODE and SESSION_SECRET');
 const pool = new Pool({ connectionString: DATABASE_URL, ssl: PGSSL ? { rejectUnauthorized: false } : undefined });
+// Keep the site running if the database drops a connection or a background task fails
+pool.on('error', e => console.error('Database connection lost:', e.message));
+process.on('unhandledRejection', e => console.error('Unhandled error:', e?.message || e));
 const counting = Object.values(F);
 const hex = c => `${c} text not null default '#14213d' check (${c} ~ '^#[0-9a-fA-F]{6}$')`;
 const SCHEMA = `
@@ -216,7 +219,13 @@ app.post('/api/admin/reset', async (req, res) => {
   res.json({ ok: true });
 });
 const SETTINGS = { snow: ['on', 'off'] }; // add new site settings here
-app.get('/api/admin/bot', async (req, res) => res.json({ ...require('./bot').status(), channels: (await pool.query('select distinct kind from bot_channels')).rows.map(r => r.kind) }));
+// The bot can run inside this app or on another host, which reports in through the database
+async function botStatus() {
+  const bot = require('./bot').status();
+  const seen = (await pool.query("select value from settings where key='bot_seen'")).rows[0];
+  return !bot.online && seen && Date.now() - Number(seen.value) < 90000 ? { online: true, text: 'Connected to Discord from another host' } : bot;
+}
+app.get('/api/admin/bot', async (req, res) => res.json({ ...await botStatus(), channels: (await pool.query('select distinct kind from bot_channels')).rows.map(r => r.kind) }));
 app.post('/api/admin/resend', async (req, res) => {
   const { game_id, kind } = req.body || {};
   if (kind !== 'result' && kind !== 'time') fail('Unknown message type');
@@ -233,7 +242,7 @@ app.post('/api/admin/resend', async (req, res) => {
     await pool.query("insert into bot_sent(guild_id,game_id,resend) select guild_id,$1::int,true from bot_channels where kind='schedule' on conflict(guild_id,game_id) do update set resend=true", [game_id]);
   }
   await logIt(pool, 'RESEND', { game_id, kind });
-  res.json({ ok: true, online: require('./bot').status().online });
+  res.json({ ok: true, online: (await botStatus()).online });
 });
 app.post('/api/admin/settings', async (req, res) => {
   const { key, value } = req.body || {};

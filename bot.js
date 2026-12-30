@@ -521,7 +521,7 @@ async function start(pool) {
     state.up = true;
     try { await client.application.commands.set(commands()); console.log('Discord bot online'); }
     catch (e) { console.error('Discord commands', e.message); }
-    const loop = () => { tick(); syncRoles(); syncLinks(); syncMarks(); };
+    const loop = () => { if (state.up) q("insert into settings values('bot_seen',$1) on conflict(key) do update set value=$1", [String(Date.now())]).catch(() => {}); tick(); syncRoles(); syncLinks(); syncMarks(); };
     loop(); setInterval(loop, 30000);
   });
   const token = process.env.DISCORD_TOKEN.trim();
