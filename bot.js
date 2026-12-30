@@ -34,8 +34,9 @@ function commands() {
   return [link, open('decommit', 'Leave your team (once per season)'), transfer, withChannel(base('transactions-channel', 'Where decommits and transfers are posted')), withChannel(base('standings', 'Post standings that stay up to date')), withChannel(base('schedule-channel', 'Announce newly scheduled games')), withChannel(base('results-channel', 'Post final results')), withChannel(base('jersey-channel', 'Post the jersey codes and keep them updated')), withChannel(base('court-codes-channel', 'Post the court codes and keep them updated')), base('admin-link', 'Link a member’s Roblox account for them').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)).addStringOption(o => o.setName('username').setDescription('Their Roblox username').setRequired(true)), base('admin-unlink', 'Remove a member’s Roblox link').addUserOption(o => o.setName('user').setDescription('Discord member').setRequired(true)), base('set-week', 'Choose the current league week').addIntegerOption(o => o.setName('week').setDescription('Week number').setMinValue(1).setMaxValue(52).setRequired(true)), withChannel(base('unscheduled-channel', 'Show this week’s games that still need a time')), base('free-agent-role', 'Manage the Free Agent role automatically').addRoleOption(o => o.setName('role').setDescription('Your Free Agent role').setRequired(true)), base('stop-posts', 'Stop automatic posts and role updates')];
 }
 
-const state = { up: false, error: '' };
-const status = () => ({ online: state.up, text: state.up ? 'Connected to Discord' : !process.env.DISCORD_TOKEN ? 'Turned off: DISCORD_TOKEN is not set' : state.error || 'Not connected yet' });
+const state = { up: false, error: '', retryAt: 0 };
+const nextTry = () => state.retryAt > Date.now() ? `. Next try in about ${Math.ceil((state.retryAt - Date.now()) / 60000)} min` : '';
+const status = () => ({ online: state.up, text: state.up ? 'Connected to Discord' : !process.env.DISCORD_TOKEN ? 'Turned off: DISCORD_TOKEN is not set' : (state.error || 'Not connected yet') + nextTry() });
 
 async function start(pool) {
   const { Client, Events, GatewayIntentBits, PermissionFlagsBits: P, MessageFlags, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
@@ -528,9 +529,23 @@ async function start(pool) {
     loop(); setInterval(loop, 30000);
   });
   const token = process.env.DISCORD_TOKEN.trim();
-  const check = await fetch('https://discord.com/api/v10/users/@me', { headers: { authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) }).then(r => r.status, e => e.message);
-  console.log('Discord: token check returned', check);
-  if (check !== 200) state.error = check === 429 ? 'Discord is rate limiting this server (429)' : check === 401 ? 'Discord rejected the token (401)' : `Token check failed: ${check}`;
+  // While Discord answers 429, wait without logging in: more requests can make the block last longer
+  let check;
+  for (;;) {
+    const r = await fetch('https://discord.com/api/v10/users/@me', { headers: { authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) }).catch(err => err);
+    check = r.status || r.message;
+    console.log('Discord: token check returned', check);
+    if (check !== 429) break;
+    const asked = Number(r.headers.get('retry-after'));
+    const wait = Math.min(asked > 0 ? Math.max(asked + 5, 60) : 900, 86400); // seconds
+    console.log('Discord says:', (await r.text().catch(() => '')).slice(0, 200).replace(/\s+/g, ' '));
+    console.log(`Discord: ${asked > 0 ? `asked to wait ${Math.ceil(asked / 60)} min` : 'no wait time given'}. Trying again in ${Math.ceil(wait / 60)} min`);
+    state.error = 'Discord is rate limiting this server (429)';
+    state.retryAt = Date.now() + wait * 1000;
+    await new Promise(done => setTimeout(done, wait * 1000));
+  }
+  state.retryAt = 0;
+  state.error = check === 200 ? '' : check === 401 ? 'Discord rejected the token (401)' : `Token check failed: ${check}`;
   setTimeout(() => { if (!client.isReady()) console.error('Discord: still not connected after 60 seconds'); }, 60000).unref();
   await client.login(token).catch(e => { state.error ||= e.message; throw e; });
 }
