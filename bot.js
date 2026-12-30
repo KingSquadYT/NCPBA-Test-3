@@ -157,6 +157,33 @@ async function start(pool) {
     await i.message.edit({ embeds });
     return i.editReply(row[kind] ? `You claimed ${kind} for this game. Press the button again to drop it.` : 'Your claim was removed.');
   }
+  async function resultCard(guildId, g, winner, best) {
+    const teams = await q('select id,name,college,primary_color from teams');
+    const [info] = await q('select season,week from games where id=$1', [g.id]);
+    const emojis = await (await client.guilds.fetch(guildId)).emojis.fetch();
+    const { rows } = table(teams, await q('select season,status,type,home_id,away_id,home_score,away_score from games'));
+    const team = id => teams.find(t => t.id === id), show = id => label(emojis, team(id));
+    const score = id => id === g.home_id ? g.home_score : g.away_score;
+    const record = id => { const r = rows.find(x => x.team.id === id); return `${r.w}-${r.l}`; };
+    const order = winner === g.home_id ? [g.home_id, g.away_id] : [g.away_id, g.home_id];
+    const board = order.map(id => `${id === winner ? '## 🏆 ' : '### '}${show(id)}  \`${score(id)}\`\n└ Record **${record(id)}**`).join('\n');
+    const summary = winner ? `\n\n> **${show(winner)}** wins ${g.forfeit ? 'by forfeit' : `by **${Math.abs(g.home_score - g.away_score)}**`}` : '';
+    const names = winner ? [team(winner).name, team(winner).college].map(key).filter(Boolean) : [];
+    const icon = emojis.find(x => names.includes(key(x.name)));
+    const picture = icon?.imageURL?.() || icon?.url || logoUrl;
+    const card = embed()
+      .setColor(parseInt((team(winner)?.primary_color || '#0197e5').slice(1), 16))
+      .setAuthor({ name: `NCPBA · ${info.season}${info.week ? ` · Week ${info.week}` : ''}`, iconURL: logoUrl })
+      .setTitle(`${g.type === 'test' ? 'TEST · ' : ''}🏁 ${g.message_id ? 'FINAL (corrected)' : 'FINAL'}`)
+      .setDescription(board + summary);
+    if (picture) card.setThumbnail(picture);
+    if (siteUrl) card.setURL(`${siteUrl}/#game/${g.id}`).setFooter({ text: 'Tap the title for the full box score' });
+    if (best) {
+      const cells = list => list.map(v => String(v).padStart(4)).join(' ');
+      card.addFields({ name: '⭐ Player of the Game', value: `**${(best.display_name || best.username).replace(/[*_`~|]/g, '\\$&')}** · ${show(best.team_id)}\n\`\`\`\n${cells(['PTS', 'REB', 'AST', 'STL', 'BLK'])}\n${cells([points(best), best.oreb + best.dreb, best.ast, best.stl, best.blk])}\n\`\`\`FG **${best.twm + best.tpm}/${best.twa + best.tpa}** · 3PT **${best.tpm}/${best.tpa}** · FT **${best.ftm}/${best.fta}**\nTOV **${best.tov}** · +/- **${best.pm > 0 ? '+' : ''}${best.pm}**` });
+    }
+    return card;
+  }
   async function results(c) {
     const games = await q(`select g.id, g.type, g.forfeit, g.home_id, g.away_id, g.home_score, g.away_score, r.message_id, r.body from games g left join bot_results r on r.game_id=g.id and r.guild_id=$1 where g.status='final' and g.home_score is not null and g.away_score is not null and (r.game_id is null or r.message_id is not null) order by g.starts_at`, [c.guild_id]);
     if (!games.length) return;
@@ -167,10 +194,8 @@ async function start(pool) {
       const best = g.forfeit ? undefined : stats.filter(s => s.game_id === g.id && (!winner || s.team_id === winner)).sort((x, y) => eff(y) - eff(x))[0];
       const body = JSON.stringify([g.away_id, g.away_score, g.home_id, g.home_score, best && [best.player_id, statLine(best)], ...(g.forfeit ? ['forfeit'] : [])]);
       if (body === g.body) continue;
-      name ||= await namer(c.guild_id);
       channel ||= await client.channels.fetch(c.channel_id);
-      const card = embed().setTitle((g.type === 'test' ? 'TEST · ' : '') + (g.message_id ? 'Final (corrected)' : 'Final')).setDescription(`${name(g.away_id)}  **${g.away_score}**\n${name(g.home_id)}  **${g.home_score}**${winner ? `\n\n🏆 ${name(winner)} wins${g.forfeit ? ' by forfeit' : ''}` : ''}`);
-      if (best) card.addFields({ name: 'Player of the game', value: `**${(best.display_name || best.username).replace(/[*_`~|]/g, '\\$&')}** · ${name(best.team_id)}\n${statLine(best)}` });
+      const card = await resultCard(c.guild_id, g, winner, best);
       let msg = g.message_id && await channel.messages.edit(g.message_id, { embeds: [card] }).catch(e => { if (e.code !== 10008) throw e; });
       if (!msg) msg = await channel.send({ embeds: [card] });
       await q('insert into bot_results values($1,$2,$3,$4) on conflict(guild_id,game_id) do update set message_id=$3, body=$4', [c.guild_id, g.id, msg.id, body]);
